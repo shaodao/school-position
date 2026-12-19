@@ -1,0 +1,17 @@
+# 本机班级数据（可能包含学生姓名，不要提交）
+/save/
+/data/
+
+# 打包中间产物（dist/班级座位表.exe 如需分发可以保留在仓库）
+/build/
+
+# 调试/测试临时输出
+/tools/_ctx_*.txt
+/tests/_*_out.html
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

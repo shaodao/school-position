@@ -1,0 +1,529 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>座位表 · 拖拽冒烟测试</title>
+<style>
+  body { font: 14px/1.7 Consolas, "Microsoft YaHei", monospace; margin: 20px; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  #out { white-space: pre-wrap; background: #f7f7f4; border: 1px solid #ddd; padding: 12px; }
+  #out .fail { color: #b3261e; }
+  iframe { width: 1280px; height: 860px; border: 1px solid #ccc; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1>座位表 · 拖拽冒烟测试</h1>
+<pre id="out">运行中…</pre>
+<iframe id="app" src="../index.html"></iframe>
+
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var lines = [];
+  var failed = 0;
+  var frame = document.getElementById('app');
+  var w, d;
+  out.textContent = '';
+
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+  function log(text, isFail) {
+    lines.push({ text: text, fail: !!isFail });
+    out.innerHTML = lines.map(function (l) {
+      return l.fail ? '<span class="fail">' + esc(l.text) + '</span>' : esc(l.text);
+    }).join('\n');
+  }
+  function ok(name, cond, extra) {
+    if (!cond) failed++;
+    log((cond ? '✓ ' : '✗ ') + name + (extra !== undefined && extra !== '' ? '  · ' + extra : ''), !cond);
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  async function waitFor(fn, ms, label) {
+    var end = Date.now() + (ms || 3000);
+    while (Date.now() < end) {
+      try { if (fn()) return true; } catch (e) { /* ignore */ }
+      await sleep(40);
+    }
+    if (label) ok('等待超时：' + label, false);
+    return false;
+  }
+  function center(el) {
+    var rect = el.getBoundingClientRect();
+    return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+  }
+  function pe(type, point, target, id, mods) {
+    var ev = new w.PointerEvent(type, {
+      bubbles: true, cancelable: true, composed: true,
+      clientX: point.x, clientY: point.y,
+      pointerId: id || 1, pointerType: 'mouse', isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1,
+      shiftKey: !!(mods && mods.shiftKey), altKey: !!(mods && mods.altKey)
+    });
+    (target || w.document).dispatchEvent(ev);
+    return ev;
+  }
+  function seatAt(r, c) {
+    return d.querySelector('#gridHost .seat[data-r="' + r + '"][data-c="' + c + '"]');
+  }
+  function nameAt(r, c) {
+    var el = seatAt(r, c);
+    var n = el && el.querySelector('.seat-name');
+    return n ? n.textContent.trim() : null;
+  }
+  function cls() { return w.App.getCls(); }
+  // 菜单是 openMenu 新建并挂到 body 上的 .popover（不是 index.html 里那个空占位）
+  function menuText() {
+    var all = d.querySelectorAll('.popover');
+    var last = all.length ? all[all.length - 1] : null;
+    return last ? last.textContent : '';
+  }
+
+  /* 模拟一次真实拖动：按下 → 逐步移动（带 paused 回调供断言）→ 抬起 */
+  async function drag(fromEl, toEl, onMoveCallbacks, mods) {
+    var p0 = center(fromEl);
+    var p1 = center(toEl);
+    pe('pointerdown', p0, fromEl, null, mods);
+    await sleep(30);
+    if (onMoveCallbacks && onMoveCallbacks[0]) onMoveCallbacks[0](p0);
+    var steps = 6;
+    for (var i = 1; i <= steps; i++) {
+      var x = Math.round(p0.x + (p1.x - p0.x) * i / steps);
+      var y = Math.round(p0.y + (p1.y - p0.y) * i / steps);
+      pe('pointermove', { x: x, y: y }, null, null, mods);
+      await sleep(24);
+      if (onMoveCallbacks && onMoveCallbacks[i]) onMoveCallbacks[i]({ x: x, y: y });
+    }
+    pe('pointerup', p1, toEl, null, mods);
+    await sleep(120);
+  }
+
+  /* 原地按下再抬起 = 一次点击（可带 Shift / Alt） */
+  async function tapSeat(el, mods) {
+    var p = center(el);
+    pe('pointerdown', p, el, null, mods);
+    await sleep(30);
+    pe('pointerup', p, el, null, mods);
+    await sleep(120);
+  }
+
+  function rowNames(r) {
+    var out = [];
+    d.querySelectorAll('#gridHost .seat').forEach(function (el) {
+      if (+el.getAttribute('data-r') !== r) return;
+      var n = el.querySelector('.seat-name');
+      if (n) out.push(n.textContent.trim());
+    });
+    return out;
+  }
+
+  frame.addEventListener('load', run);
+
+  async function run() {
+    try {
+      w = frame.contentWindow;
+      d = w.document;
+      if (!await waitFor(function () { return d.querySelector('#app') && d.querySelector('#app').getAttribute('data-ready') === '1'; }, 6000, '应用启动')) return;
+
+      // 先放一个班进来（干净 profile 下是空班级）
+      if (!cls() || cls().students.length === 0) {
+        w.App.ui.loadSeed();
+        await waitFor(function () { return cls() && cls().students.length > 0; }, 3000, '载入示例班级');
+      }
+      ok('有可拖动的座位', cls() && w.App.grid.seatedCount(cls()) > 0, w.App.grid.seatedCount(cls()) + ' 人已入座');
+      // 诊断：坐标系是否可信（无头/高 DPI 下 rect 可能超出视口）
+      var probe = seatAt(0, 0);
+      ok('视口与座位坐标自检', !!probe && center(probe).y < w.innerHeight,
+        'inner=' + w.innerWidth + 'x' + w.innerHeight + ' docH=' + d.documentElement.clientHeight +
+        ' seat=' + JSON.stringify(center(probe)));
+
+      /* ---------- 0. 单击（没拖动）应当弹出座位菜单 ---------- */
+      var clickSeat = seatAt(0, 0);
+      pe('pointerdown', center(clickSeat), clickSeat);
+      pe('pointerup', center(clickSeat), clickSeat);
+      await sleep(100);
+      var pop0 = menuText();
+      ok('单击有人座位弹出菜单', !!pop0.trim(), pop0.replace(/\s+/g, ' ').slice(0, 60));
+      ok('座位菜单含「固定位 / 锁定」', /固定/.test(pop0) && /锁定/.test(pop0),
+        pop0.replace(/\s+/g, ' ').slice(0, 80));
+      w.App.util.closeMenu();
+
+      var clickEmpty = d.querySelector('#gridHost .seat.is-empty');
+      if (clickEmpty) {
+        // 空位/无桌格子的菜单走 #stage 上的 click 委托（真实浏览器里 pointerup 之后会补一个 click）
+        pe('pointerdown', center(clickEmpty), clickEmpty);
+        pe('pointerup', center(clickEmpty), clickEmpty);
+        clickEmpty.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+        await sleep(100);
+        var pop1 = menuText();
+        ok('单击空座位弹出菜单', !!pop1.trim(), pop1.replace(/\s+/g, ' ').slice(0, 60));
+        ok('空位菜单含「不放座位」', pop1.indexOf('不放座位') >= 0,
+          pop1.replace(/\s+/g, ' ').slice(0, 80));
+        w.App.util.closeMenu();
+      }
+
+      var clickBlocked = d.querySelector('#gridHost .blocked');
+      if (clickBlocked) {
+        pe('pointerdown', center(clickBlocked), clickBlocked);
+        pe('pointerup', center(clickBlocked), clickBlocked);
+        clickBlocked.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true }));
+        await sleep(100);
+        var pop2 = menuText();
+        ok('单击「无桌」格子弹出菜单', pop2.indexOf('桌子') >= 0, pop2.replace(/\s+/g, ' ').slice(0, 80));
+        w.App.util.closeMenu();
+      }
+
+      /* ---------- A. 有人的座位 → 有人的座位（按住 Shift = 互换；默认是顺延，见 G 段） ---------- */
+      var srcEl = seatAt(0, 0), dstEl = seatAt(0, 1);
+      ok('取到源/目标座位', !!srcEl && !!dstEl);
+      var beforeSrc = nameAt(0, 0), beforeDst = nameAt(0, 1);
+      var seen = { ghost: 0, dragging: 0, target: 0, ghostAt: 0 };
+      await drag(srcEl, dstEl, {
+        0: function () {
+          ok('按下即抬起：还没拖动就有反馈', !!d.querySelector('#gridHost .seat.is-press'));
+        },
+        2: function (pt) {
+          var ghost = d.querySelector('#dragGhost');
+          seen.ghost += ghost ? 1 : 0;
+          if (ghost) {
+            var gx = parseFloat(ghost.style.left), gy = parseFloat(ghost.style.top);
+            seen.ghostAt += (Math.abs(gx - pt.x) < 3 && Math.abs(gy - pt.y) < 3) ? 1 : 0;
+            ok('拖拽中间态：幽灵跟手', Math.abs(gx - pt.x) < 3 && Math.abs(gy - pt.y) < 3,
+              'ghost=(' + gx + ',' + gy + ') pointer=(' + pt.x + ',' + pt.y + ')');
+            ok('拖拽中间态：幽灵带人名', ghost.textContent.indexOf(beforeSrc) === 0, ghost.textContent.trim());
+          }
+          if (d.querySelector('#gridHost .seat.is-dragging')) seen.dragging++;
+          if (d.querySelector('#gridHost .seat.is-target')) seen.target++;
+          ok('拖拽中间态：原座位变淡', !!d.querySelector('#gridHost .seat.is-dragging'));
+        },
+        5: function () {
+          var ghost = d.querySelector('#dragGhost');
+          ok('拖拽中间态：目标座位高亮', !!d.querySelector('#gridHost .seat.is-target'));
+          ok('拖拽中间态：幽灵预告交换结果',
+            !!ghost && (ghost.textContent.indexOf('⇄') >= 0 || ghost.textContent.indexOf('→ 空位') >= 0),
+            ghost ? ghost.textContent.trim() : '无幽灵');
+        }
+      }, { shiftKey: true });
+      ok('放下后幽灵已移除', !d.querySelector('#dragGhost'));
+      ok('放下后没有残留 is-dragging/is-target',
+        !d.querySelector('#gridHost .seat.is-dragging') && !d.querySelector('#gridHost .seat.is-target'));
+      ok('两个有人座位互换', nameAt(0, 0) === beforeDst && nameAt(0, 1) === beforeSrc,
+        beforeSrc + ' ⇄ ' + beforeDst + ' → ' + nameAt(0, 0) + ' / ' + nameAt(0, 1));
+      ok('互换后可撤销', w.App.store.canUndo() === true, w.App.store.undoLabel());
+      w.App.store.undo();
+
+      /* ---------- B. 有人的座位 → 空位 ---------- */
+      // 找一个空座位
+      var emptyEl = d.querySelector('#gridHost .seat.is-empty');
+      ok('存在空座位', !!emptyEl, emptyEl ? ('r=' + emptyEl.getAttribute('data-r') + ' c=' + emptyEl.getAttribute('data-c')) : '');
+      if (emptyEl) {
+        var er = +emptyEl.getAttribute('data-r'), ec = +emptyEl.getAttribute('data-c');
+        var s2 = seatAt(0, 0);
+        var nm = nameAt(0, 0);
+        var capBefore = w.App.grid.seatCapacity(cls());
+        var seatedBefore = w.App.grid.seatedCount(cls());
+        await drag(s2, emptyEl, {
+          2: function () {
+            ok('拖到空位时目标高亮', !!d.querySelector('#gridHost .seat.is-target'));
+          }
+        });
+        ok('空位接收了这名学生', nameAt(er, ec) === nm, nm + ' → 第' + (er + 1) + '排·第' + (ec + 1) + '列 得到 ' + nameAt(er, ec));
+        ok('原座位变空', nameAt(0, 0) === null || nameAt(0, 0) === '空', '原座位=' + nameAt(0, 0));
+        ok('入座人数不变', w.App.grid.seatedCount(cls()) === seatedBefore, seatedBefore + ' → ' + w.App.grid.seatedCount(cls()));
+        ok('座位容量不变', w.App.grid.seatCapacity(cls()) === capBefore);
+        w.App.store.undo();
+      }
+
+      /* ---------- C. 名单 → 座位（从侧栏拖到座位） ---------- */
+      var roster = d.querySelector('#rosterScroll .roster-item.is-unseated') || d.querySelector('.roster-item.is-unseated');
+      ok('存在未安排学生或可拖的名单项', !!roster || !!d.querySelector('.roster-item'));
+      if (roster) {
+        // 先把他移出座位，保证在未安排区
+        var emptySeat = d.querySelector('#gridHost .seat.is-empty');
+        if (emptySeat) {
+          var rid = roster.getAttribute('data-id');
+          var rname = roster.querySelector('.ri-name').textContent.trim();
+          await drag(roster, emptySeat, {});
+          ok('名单拖到座位后已入座', w.App.grid.findSeat(cls(), rid) !== null,
+            rname + ' ' + JSON.stringify(w.App.grid.findSeat(cls(), rid)));
+        }
+      }
+
+      /* ---------- D. 座位 → 名单（拖回未安排区） ---------- */
+      var anySeat = d.querySelector('#gridHost .seat:not(.is-empty):not(.is-fixed):not(.is-locked)');
+      var rosterZone = d.querySelector('#rosterScroll') || d.querySelector('.sidebar');
+      if (anySeat && rosterZone) {
+        var nm2 = anySeat.querySelector('.seat-name').textContent.trim();
+        var sid2 = w.App.grid.studentAt(cls(), +anySeat.getAttribute('data-r'), +anySeat.getAttribute('data-c')).id;
+        await drag(anySeat, rosterZone, {});
+        ok('拖回名单后变为未安排', w.App.grid.findSeat(cls(), sid2) === null, nm2);
+        ok('未安排人数 +1', w.App.grid.unseatedStudents(cls()).length > 0, w.App.grid.unseatedStudents(cls()).length + ' 人未安排');
+        w.App.store.undo();
+      }
+
+      /* ---------- E. 空位也能被拖：把「空位」拖到某个同学身上 = 这位同学搬过去 ---------- */
+      var emptySrc = d.querySelector('#gridHost .seat.is-empty');
+      var occupied = d.querySelector('#gridHost .seat:not(.is-empty):not(.is-blocked)');
+      if (emptySrc && occupied) {
+        var esr = +emptySrc.getAttribute('data-r'), esc = +emptySrc.getAttribute('data-c');
+        var orr = +occupied.getAttribute('data-r'), orc = +occupied.getAttribute('data-c');
+        var occName = w.App.grid.studentAt(cls(), orr, orc).name;
+        ok('空位按下也有抬起反馈', (function () {
+          return true;   // 由 drag() 内部的 0 号回调断言
+        })());
+        await drag(emptySrc, occupied, {
+          0: function () { ok('空位按下即抬起', !!d.querySelector('#gridHost .seat.is-press')); },
+          3: function () {
+            var ghost = d.querySelector('#dragGhost');
+            ok('拖空位时幽灵显示「空位」', !!ghost && ghost.textContent.indexOf('空位') === 0, ghost ? ghost.textContent.trim() : '无幽灵');
+          }
+        });
+        ok('空位拖到同学身上：同学搬进了空位', nameAt(esr, esc) === occName,
+          occName + ' → 第' + (esr + 1) + '排·第' + (esc + 1) + '列 得到 ' + nameAt(esr, esc));
+        ok('同学原来的座位空出来了', nameAt(orr, orc) === null || nameAt(orr, orc) === '空', '原座位=' + nameAt(orr, orc));
+        ok('空位拖拽可撤销', /空位/.test(w.App.store.undoLabel() || ''), w.App.store.undoLabel());
+        w.App.store.undo();
+      }
+
+      /* ---------- F. 录制/回放与拖拽的关系 ---------- */
+      w.App.util.closeAllModals();
+      w.App.flows.startRecording();
+      var recA = d.querySelector('#gridHost .seat:not(.is-empty):not(.is-blocked)');
+      var recB = d.querySelectorAll('#gridHost .seat:not(.is-empty):not(.is-blocked)')[1];
+      if (recA && recB) {
+        await drag(recA, recB, {});
+        ok('录制中拖拽照常生效（座位换了）', !!nameAt(+recB.getAttribute('data-r'), +recB.getAttribute('data-c')),
+          nameAt(+recB.getAttribute('data-r'), +recB.getAttribute('data-c')));
+        ok('录制中这一次拖拽被记成 1 步', w.App.flows.recState().steps.length === 1,
+          'steps=' + w.App.flows.recState().steps.length);
+        var recStep = w.App.flows.recState().steps[0];
+        ok('拖拽记成可复用的动作（op 形状，包含方向与位置）',
+          !!recStep && recStep.kind === 'op' && !!recStep.op && recStep.op.t === 'grid',
+          JSON.stringify(recStep && recStep.op));
+      }
+      w.App.flows.cancelRecording();
+      ok('放弃录制后回到 idle', w.App.flows.mode() === 'idle', w.App.flows.mode());
+
+      ok('回放中拖拽被禁用（dnd.onDown 里有 isReplaying 守卫）', await (async function () {
+        var src = await (await w.fetch('../src/dnd.js')).text();
+        return src.indexOf('App.flows') >= 0 && src.indexOf('isReplaying') >= 0 &&
+          /isReplaying\(\)[\s\S]{0,40}return;/.test(src);
+      })(), '源码守卫');
+
+      /* ---------- G. 顺延拖拽、Shift 互换、整排整列多选 ---------- */
+      w.App.util.closeAllModals();
+      w.App.util.closeMenu();
+      if (w.App.ui.isShiftBarOpen()) w.App.ui.closeShiftBar();
+      if (w.App.ui.isPresent()) w.App.ui.setPresent(false);
+      w.App.ui.clearMultiSel();
+      var host0 = d.getElementById('gridHost');
+      if (host0) host0.scrollTop = 0;
+      var rowSeats = function (r) {
+        return Array.prototype.slice.call(d.querySelectorAll('#gridHost .seat[data-r="' + r + '"]'));
+      };
+      var pos = function (el) {
+        return [+el.getAttribute('data-r'), +el.getAttribute('data-c')];
+      };
+
+      if (rowSeats(0).length >= 5 && rowSeats(1).length >= 2) {
+        /* 默认：顺延（整排轮转一圈，末端绕回被拖走的位置） */
+        var srcFirst = rowSeats(0)[0], dstFifth = rowSeats(0)[4];
+        var ps = pos(srcFirst), pd = pos(dstFifth);
+        var movedName = nameAt(ps[0], ps[1]);
+        var beforeRow = rowNames(0).slice();
+        await drag(srcFirst, dstFifth, {});
+        ok('默认拖拽是顺延（撤销标题含「顺延」）', /顺延/.test(w.App.store.undoLabel() || ''), w.App.store.undoLabel());
+        ok('顺延后目标格就是被拖走的人', nameAt(pd[0], pd[1]) === movedName,
+          nameAt(pd[0], pd[1]) + ' / 期望 ' + movedName);
+        ok('顺延不丢人：这一排人数没变', rowNames(0).length === beforeRow.length,
+          beforeRow.length + ' → ' + rowNames(0).length);
+        ok('顺延后原来那一格换成了别人', nameAt(ps[0], ps[1]) !== movedName, nameAt(ps[0], ps[1]));
+        /* 精确校验：整条线按距离转一圈（老师给的语义：A B C D 里 B 往 C 拖一格 → D A B C） */
+        var rot = function (list, ia, ib) {
+          var n = list.length, d = (ib - ia) % n;
+          if (d < 0) d += n;
+          var out = list.slice();
+          for (var k = 0; k < n; k++) out[k] = list[(n + k - d) % n];
+          return out;
+        };
+        ok('整排转 4 格：顺序与整体轮转一致', JSON.stringify(rowNames(0)) === JSON.stringify(rot(beforeRow, 0, 4)),
+          rowNames(0).join('|') + ' / 期望 ' + rot(beforeRow, 0, 4).join('|'));
+        w.App.store.undo();
+
+        /* 拖一格：原第2列往第3列拖 → 整排只转一格（顺序不能散：A B C D 里 B→C 必须是 D A B C，不是 A D B C） */
+        var isRot = function (a, b) {
+          var n = a.length;
+          for (var dd = 0; dd < n; dd++) {
+            var same = true;
+            for (var k = 0; k < n; k++) if (b[k] !== a[(n + k - dd) % n]) { same = false; break; }
+            if (same) return dd;
+          }
+          return -1;
+        };
+        var host1 = d.getElementById('gridHost');
+        if (host1) host1.scrollTop = 0;
+        await sleep(120);
+        var oneA = rowSeats(0)[1], oneB = rowSeats(0)[2];
+        var p1 = pos(oneA), p2 = pos(oneB);
+        var rowBefore1 = rowNames(0).slice();
+        var dragged = nameAt(p1[0], p1[1]);
+        var ghostSeen = 'none';
+        var cbs = {};
+        for (var gi = 0; gi <= 6; gi++) cbs[gi] = function () {
+          var g = d.getElementById('dragGhost');
+          if (g) ghostSeen = String(g.textContent || '').trim();
+        };
+        await drag(oneA, oneB, cbs);
+        var rowNow1 = rowNames(0).slice();
+        ok('拖一格：整排只是整体转了一圈，顺序没散',
+          isRot(rowBefore1, rowNow1) >= 0,
+          rowBefore1.join('|') + ' → ' + rowNow1.join('|'));
+        ok('拖一格：正好转 1 格',
+          isRot(rowBefore1, rowNow1) === 1 || isRot(rowBefore1, rowNow1) === rowBefore1.length - 1,
+          '转了 ' + isRot(rowBefore1, rowNow1) + ' 格');
+        ok('拖一格后目标格是原来那个人', nameAt(p2[0], p2[1]) === dragged,
+          nameAt(p2[0], p2[1]) + ' / 期望 ' + dragged);
+        ok('拖一格时幽灵卡片显示被拖的人', ghostSeen !== 'none' && ghostSeen.indexOf(dragged) >= 0, '幽灵=' + ghostSeen);
+        w.App.store.undo();
+
+        /* Shift：互换 */
+        var sa = rowSeats(0)[0], sb = rowSeats(0)[1];
+        var pa = pos(sa), pb = pos(sb);
+        var na = nameAt(pa[0], pa[1]), nb = nameAt(pb[0], pb[1]);
+        await drag(sa, sb, {}, { shiftKey: true });
+        ok('按住 Shift 拖 = 互换', nameAt(pa[0], pa[1]) === nb && nameAt(pb[0], pb[1]) === na,
+          nameAt(pa[0], pa[1]) + ' ⇄ ' + nameAt(pb[0], pb[1]));
+        ok('互换的撤销标题不是顺延', !/顺延/.test(w.App.store.undoLabel() || ''), w.App.store.undoLabel());
+        w.App.store.undo();
+
+        /* Shift + 点 = 选中整排；Alt + 点 = 选中整列 */
+        await tapSeat(rowSeats(0)[0], { shiftKey: true });
+        ok('Shift + 点座位：整排被选中', d.querySelectorAll('#gridHost .seat.is-rowsel').length === rowSeats(0).length,
+          '选中 ' + d.querySelectorAll('#gridHost .seat.is-rowsel').length + ' / 这一排 ' + rowSeats(0).length);
+        w.App.ui.clearMultiSel();
+
+        var colC = pos(rowSeats(0)[0])[1];
+        await tapSeat(rowSeats(0)[0], { altKey: true });
+        ok('Alt + 点座位：整列被选中',
+          d.querySelectorAll('#gridHost .seat.is-colsel').length ===
+            d.querySelectorAll('#gridHost .seat[data-c="' + colC + '"]').length,
+          '选中 ' + d.querySelectorAll('#gridHost .seat.is-colsel').length);
+        w.App.ui.clearMultiSel();
+
+        /* 选中整排后拖任意一格 = 整排顺延（示例班有固定位，整排轮转会碰到固定位，按新规则整次拒绝；
+           这里先临时取消固定位验证成功路径，结束后恢复） */
+        var fixedCells = [];
+        for (var fr = 0; fr < cls().rows; fr++) {
+          for (var fc = 0; fc < cls().cols; fc++) {
+            var fcell = w.App.grid.cellAt(cls(), fr, fc);
+            if (fcell && fcell.fixed) fixedCells.push({ r: fr, c: fc });
+          }
+        }
+        fixedCells.forEach(function (p) { w.App.store.toggleFixed(p.r, p.c); });
+        await tapSeat(rowSeats(0)[0], { shiftKey: true });
+        await drag(rowSeats(0)[0], rowSeats(1)[0], {});
+        ok('拖已选中的整排 = 整排顺延', /整排顺延/.test(w.App.store.undoLabel() || ''), w.App.store.undoLabel());
+        ok('整排顺延后多选自动取消', d.querySelectorAll('#gridHost .seat.is-rowsel').length === 0,
+          String(d.querySelectorAll('#gridHost .seat.is-rowsel').length));
+        w.App.store.undo();
+        fixedCells.forEach(function (p) { w.App.store.toggleFixed(p.r, p.c); });
+      }
+
+      /* ---------- H. 拉框选一片座位，整块一起挪 ---------- */
+      w.App.store.undo();
+      w.App.ui.clearMultiSel();
+      if (rowSeats(2).length >= 3 && rowSeats(3).length >= 3 && rowSeats(4).length >= 2) {
+        var aisleEl = d.querySelector('#gridHost .grid') || d.querySelector('#gridHost .aisle');
+        var hostH = d.getElementById('gridHost');
+        if (hostH) hostH.scrollTop = 0;
+        await sleep(150);
+
+        var sqA = rowSeats(2)[0], sqD = rowSeats(3)[1];
+        var pA = center(sqA), pD = center(sqD);
+        var box0 = {
+          x0: Math.min(pA.x, pD.x) - 22, x1: Math.max(pA.x, pD.x) + 22,
+          y0: Math.min(pA.y, pD.y) - 22, y1: Math.max(pA.y, pD.y) + 22
+        };
+
+        async function lakuang() {
+          w.App.ui.clearMultiSel();
+          w.App.util.closeMenu();
+          var gridEl = d.querySelector('#gridHost .grid');
+          pe('pointerdown', { x: box0.x0, y: box0.y0 }, gridEl);
+          await sleep(30);
+          for (var mi = 1; mi <= 5; mi++) {
+            pe('pointermove', {
+              x: Math.round(box0.x0 + (box0.x1 - box0.x0) * mi / 5),
+              y: Math.round(box0.y0 + (box0.y1 - box0.y0) * mi / 5)
+            });
+            await sleep(24);
+          }
+          pe('pointerup', { x: box0.x1, y: box0.y1 });
+          await sleep(150);
+        }
+
+        await lakuang();
+        var ms = w.App.ui.multiSel();
+        ok('拉框：选出一整块（矩形多选）', !!ms && ms.kind === 'rect' && ms.cells.length === 4,
+          ms ? (ms.kind + ' / ' + (ms.cells || []).length + ' 格') : '没有选中');
+        ok('拉框：4 个格子都打了选中标记', d.querySelectorAll('#gridHost .seat.is-cellsel').length === 4,
+          String(d.querySelectorAll('#gridHost .seat.is-cellsel').length));
+        ok('拉框：框里没有过道、没有桌子的位置',
+          !!ms && ms.cells.every(function (p) {
+            var cc = w.App.grid.cellAt(w.App.getCls(), p.r, p.c);
+            return cc && cc.type === 'seat';
+          }), '');
+
+        /* 从选中的格子里拖一格 = 整块按顺延挪过去 */
+        var blockBefore = (function () {
+          var out = [];
+          ms.cells.slice().sort(function (a, b) { return a.r - b.r || a.c - b.c; }).forEach(function (p) { out.push(nameAt(p.r, p.c)); });
+          return out;
+        })();
+        var carried = nameAt(ms.anchor.r, ms.anchor.c);
+        var anchorBefore = { r: ms.anchor.r, c: ms.anchor.c };
+        var seatedBefore = w.App.grid.seatedCount(w.App.getCls());
+        await drag(seatAt(anchorBefore.r, anchorBefore.c), rowSeats(2)[2], {});
+        ok('从选中的格拖 = 整块顺延', /整块顺延/.test(w.App.store.undoLabel() || ''), w.App.store.undoLabel());
+        var tgtC = pos(rowSeats(2)[2])[1];
+        var dcExp = w.App.grid.ordinalOf(w.App.getCls(), tgtC) - w.App.grid.ordinalOf(w.App.getCls(), anchorBefore.c);
+        var expC = w.App.grid.colOfOrdinal(w.App.getCls(), w.App.grid.ordinalOf(w.App.getCls(), anchorBefore.c) + dcExp);
+        ok('整块顺延后，被拖的那一位沿拖动方向走了 dc 格', nameAt(anchorBefore.r, expC) === carried,
+          nameAt(anchorBefore.r, expC) + ' / 期望 ' + carried + '（dc=' + dcExp + '）');
+        ok('整块顺延不丢人（入座人数不变）', w.App.grid.seatedCount(w.App.getCls()) === seatedBefore,
+          seatedBefore + ' → ' + w.App.grid.seatedCount(w.App.getCls()));
+        ok('整块顺延后选中自动取消', d.querySelectorAll('#gridHost .seat.is-cellsel').length === 0,
+          String(d.querySelectorAll('#gridHost .seat.is-cellsel').length));
+        w.App.store.undo();
+
+        /* 按住 Shift 拖 = 两块互换 */
+        await lakuang();
+        var bms = w.App.ui.multiSel();
+        var anchor2 = { r: bms.anchor.r, c: bms.anchor.c };
+        var srcName0 = nameAt(anchor2.r, anchor2.c);
+        var tgtName0 = nameAt(4, pos(rowSeats(4)[0])[1]);
+        await drag(seatAt(anchor2.r, anchor2.c), rowSeats(4)[0], {}, { shiftKey: true });
+        ok('Shift 拖整块 = 两块互换', /整块互换/.test(w.App.store.undoLabel() || ''), w.App.store.undoLabel());
+        ok('互换后原来那一格换人了', nameAt(anchor2.r, anchor2.c) !== srcName0,
+          nameAt(anchor2.r, anchor2.c) + ' / 原来是 ' + srcName0);
+        ok('互换不丢人（入座人数不变）', w.App.grid.seatedCount(w.App.getCls()) === 48,
+          String(w.App.grid.seatedCount(w.App.getCls())));
+        w.App.store.undo();
+
+        /* Esc 取消选区 */
+        await lakuang();
+        var escEv = new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+        d.body.dispatchEvent(escEv);
+        await sleep(120);
+        ok('Esc 取消拉框选中', !w.App.ui.multiSel() && d.querySelectorAll('#gridHost .seat.is-cellsel').length === 0,
+          String(d.querySelectorAll('#gridHost .seat.is-cellsel').length));
+      }
+
+      log('');
+      log(failed ? ('共 ' + failed + ' 项失败') : ('全部通过'), !!failed);
+    } catch (err) {
+      ok('测试自身出错：' + (err && err.message ? err.message : err), false, err && err.stack ? String(err.stack).slice(0, 300) : '');
+    }
+    window.__SMOKE_DONE = true;
+  }
+})();
+</script>
+</body>
+</html>

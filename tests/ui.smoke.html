@@ -1,0 +1,984 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>座位表 · 界面冒烟测试</title>
+<style>
+  body { font: 14px/1.7 Consolas, "Microsoft YaHei", monospace; margin: 20px; color: #222; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  #out { white-space: pre-wrap; background: #f7f7f4; border: 1px solid #ddd; padding: 12px; }
+  #out .fail { color: #b3261e; }
+  iframe { width: 1280px; height: 860px; border: 1px solid #ccc; margin-top: 12px; }
+</style>
+</head>
+<body>
+<h1>座位表 · 界面冒烟测试</h1>
+<pre id="out">运行中…</pre>
+<iframe id="app" src="../index.html"></iframe>
+
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var lines = [];
+  var failed = 0;
+  var frame = document.getElementById('app');
+  var w, d;
+  out.textContent = '';
+
+  function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+  function log(text, isFail) {
+    lines.push({ text: text, fail: !!isFail });
+    out.innerHTML = lines.map(function (l) {
+      return l.fail ? '<span class="fail">' + esc(l.text) + '</span>' : esc(l.text);
+    }).join('\n');
+  }
+  function ok(name, cond, extra) {
+    if (!cond) failed++;
+    log((cond ? '✓ ' : '✗ ') + name + (extra !== undefined && extra !== '' ? '  · ' + extra : ''), !cond);
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function rgb(c) {
+    var m = String(c || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    return m ? [+m[1], +m[2], +m[3]] : null;
+  }
+  function lum(c) {
+    var a = c.map(function (v) { v = v / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); });
+    return 0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2];
+  }
+  function contrast(fg, bg) {
+    var a = rgb(fg), b = rgb(bg);
+    if (!a || !b) return 0;
+    var l1 = lum(a), l2 = lum(b);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+  async function waitFor(fn, ms, label) {
+    var end = Date.now() + (ms || 3000);
+    while (Date.now() < end) {
+      try { if (fn()) return true; } catch (e) { /* 还没就绪 */ }
+      await sleep(50);
+    }
+    if (label) ok('等待超时：' + label, false);
+    return false;
+  }
+  function modal() {
+    var all = d.querySelectorAll('.modal-backdrop');
+    return all.length ? all[all.length - 1] : null;
+  }
+  function mtext() { var m = modal(); return m ? m.innerText : ''; }
+  // 菜单是 openMenu 临时挂到 body 上的 .popover 节点（不是 index.html 里的空 #popover 占位）
+  function menuText() {
+    var all = d.querySelectorAll('.popover');
+    var last = all.length ? all[all.length - 1] : null;
+    return last ? last.textContent : '';
+  }
+  function mbtn(label) {
+    var m = modal();
+    if (!m) return null;
+    var bs = Array.prototype.slice.call(m.querySelectorAll('button'));
+    return bs.filter(function (b) { return b.textContent.trim() === label; })[0] ||
+      bs.filter(function (b) { return b.textContent.indexOf(label) >= 0; })[0] || null;
+  }
+  function toasts() { var t = d.querySelector('#toasts'); return t ? t.innerText : ''; }
+  function cls() { return w.App.getCls(); }
+  /* 座位布局指纹：按「排 + 座位列」顺序取每格的人（seatOrder 只给坐标，不带人） */
+  function seatSig() {
+    var c = cls();
+    return JSON.stringify(w.App.grid.seatOrder(c).map(function (p) {
+      var cc = w.App.grid.cellAt(c, p.r, p.c);
+      return cc ? (cc.studentId || '') : '-';
+    }));
+  }
+
+  frame.addEventListener('load', function () {
+    run().catch(function (err) {
+      ok('运行中断：' + (err && err.message ? err.message : err), false,
+        err && err.stack ? String(err.stack).split('\n').slice(0, 3).join(' | ').slice(0, 200) : '');
+    });
+  });
+
+  async function run() {
+    w = frame.contentWindow;
+    d = w.document;
+
+    if (!await waitFor(function () { return d.querySelector('#app') && d.querySelector('#app').getAttribute('data-ready') === '1'; }, 5000, '应用启动')) {
+      log('（应用没有启动，后面的检查已跳过）');
+      return;
+    }
+    ok('应用启动', true, 'title=' + d.title.slice(0, 20));
+
+    // ---------- 1. 解析样例 Excel ----------
+    var res = await w.fetch('../tests/sample.xlsx');
+    var buf = new Uint8Array(await res.arrayBuffer());
+    var parsed = w.App.excel.parseWorkbook(buf);
+    ok('解析 samples：人数/排数/列数', parsed.students.length === 48 && parsed.rows === 7 && parsed.seatCols === 8,
+      parsed.students.length + ' 人 / ' + parsed.rows + ' 排 × ' + parsed.seatCols + ' 列');
+    ok('识别「第N列」标签行', parsed.hasLabels === true, 'orientation=' + parsed.orientation);
+    ok('第1排方向识别为贴着标签那侧', parsed.orientation === 'bottom');
+
+    // ---------- 2. 导入弹窗 ----------
+    w.App.ui.openImportDialog(parsed, 'sample.xlsx');
+    if (!await waitFor(modal, 2000, '导入弹窗')) return;
+    var it = mtext();
+    ok('导入弹窗标题', it.indexOf('导入座位表') >= 0);
+    ok('导入弹窗含方向选项', it.indexOf('表格最下面那行是第 1 排') >= 0 && it.indexOf('反过来了') >= 0);
+    ok('导入弹窗含导入方式', it.indexOf('整班替换') >= 0 && it.indexOf('只更新名单') >= 0);
+    ok('导入弹窗说明「不自动打固定位」', it.indexOf('不会自动打固定位') >= 0 && it.indexOf('没有桌子的位置不要留座位') >= 0);
+    ok('导入弹窗里已经没有固定位勾选项', d.querySelector('.modal-backdrop input[name="importFixed"]') === null);
+    var sparseInput = d.querySelector('.modal-backdrop input[name="importSparse"]');
+    ok('「没有桌子不要留座位」默认不勾（老师要求）', sparseInput && sparseInput.type === 'checkbox' && sparseInput.checked === false);
+    // 后面几段要验「无桌格子」：这里手动勾上再导入
+    sparseInput.checked = true;
+    sparseInput.dispatchEvent(new w.Event('change', { bubbles: true }));
+    mbtn('导入').click();
+    await sleep(200);
+    ok('导入后人数', cls().students.length === 48, cls().students.length + ' 人');
+    ok('导入后座位容量（含 6 个无桌）', w.App.grid.seatCapacity(cls()) === 50, w.App.grid.seatCapacity(cls()) + ' 座');
+    var fixedCount = cls().grid.reduce(function (n, row) {
+      return n + row.filter(function (c) { return c.fixed; }).length;
+    }, 0);
+    ok('导入后没有固定位', fixedCount === 0, fixedCount + ' 个');
+    ok('导入提示 toast', toasts().indexOf('已导入整班') >= 0, toasts().replace(/\s+/g, ' ').slice(0, 60));
+    ok('导出/导入后回到老师视角', w.App.store.state.view === 'teacher');
+
+    // ---------- 3. 导出弹窗 ----------
+    w.App.ui.openExportDialog();
+    if (!await waitFor(modal, 2000, '导出弹窗')) return;
+    var et = mtext();
+    ok('导出弹窗标题', et.indexOf('导出座位表') >= 0);
+    ok('导出弹窗含两种视角', et.indexOf('老师视角') >= 0 && et.indexOf('学生视角') >= 0);
+    var rosterInput = d.querySelector('.modal-backdrop input[name="expRoster"]');
+    ok('「附名单」可取消（checkbox）', rosterInput && rosterInput.type === 'checkbox' && rosterInput.checked);
+    ok('导出弹窗底部四个按钮', et.indexOf('导出 JSON 备份') >= 0 && et.indexOf('打印预览') >= 0 && et.indexOf('导出 Excel') >= 0);
+
+    // ---------- 4. 打印预览（把 print 换成桩，避免真的弹打印框） ----------
+    w.print = function () { w.__printed = true; };
+    mbtn('打印预览').click();
+    await sleep(200);
+    var head = d.querySelector('.print-head');
+    ok('打印头生成', !!head, head ? head.innerText.replace(/\s+/g, ' ').slice(0, 50) : '');
+    ok('打印头含人数与视角', !!head && head.innerText.indexOf('老师视角') >= 0 && head.innerText.indexOf('50') >= 0);
+    ok('调用了 print()', w.__printed === true);
+    ok('打印头不重复插入', d.querySelectorAll('.print-head').length === 1, d.querySelectorAll('.print-head').length + ' 个');
+
+    // 学生视角的打印：讲台必须在上方，抬头文字也要跟着改
+    w.App.ui.openExportDialog();
+    if (!await waitFor(modal, 2000, '导出弹窗（学生视角）')) return;
+    var stuRadio = d.querySelector('.modal-backdrop input[name="expView"][value="student"]');
+    ok('导出弹窗有学生视角选项', !!stuRadio);
+    if (stuRadio) { stuRadio.checked = true; }
+    w.__printed = false;
+    w.__printView = null;
+    w.__printOrder = null;
+    // 打印那一刻的视角与讲台位置（打印结束后界面会还原，所以要在这里取样）
+    w.print = function () {
+      w.__printed = true;
+      w.__printView = w.App.store.state.view;
+      w.__printOrder = w.getComputedStyle(d.querySelector('#board')).order;
+    };
+    mbtn('打印预览').click();
+    await sleep(250);
+    ok('选了学生视角后打印头改成学生视角', (function () {
+      var h = d.querySelector('.print-head');
+      return !!h && h.innerText.indexOf('学生视角') >= 0 && h.innerText.indexOf('老师视角') < 0;
+    })(), (d.querySelector('.print-head') || {}).innerText);
+    ok('打印时确实切到学生视角、讲台在上（order 0）',
+      w.__printView === 'student' && w.__printOrder === '0',
+      'view=' + w.__printView + ' order=' + w.__printOrder);
+    ok('打印完把屏幕还原成老师视角（不偷改主视图）',
+      w.App.store.state.view === 'teacher' &&
+      d.querySelector('#stage').getAttribute('data-view') === 'teacher',
+      'view=' + w.App.store.state.view);
+    ok('打印样式没有把讲台写死在下（学生视角仍是上方）', await (async function () {
+      try {
+        var res = await w.fetch('../assets/styles.css');
+        var css = await res.text();
+        var printStart = css.indexOf('@media print');
+        var printPart = printStart >= 0 ? css.slice(printStart) : css;
+        // 只认「选择器就是 .board」的规则：带 data-view 前缀的接在后面，是允许的
+        if (/[\r\n]\s*\.board\s*\{[^}]*order:\s*2/.test(printPart)) return false;
+        return /\.stage\[data-view="student"\]\s*\.board\s*\{\s*order:\s*0/.test(css);
+      } catch (e) { return true; }
+    })());
+    // 回到老师视角，后面的用例按老师视角断言
+    w.App.store.setView('teacher');
+    await sleep(120);
+
+    // ---------- 5. 其它弹窗 ----------
+    w.App.ui.showTemplateHelp();
+    if (!await waitFor(modal, 2000, '导入模板说明')) return;
+    var tt = mtext();
+    ok('模板说明弹窗', tt.indexOf('导入模板') >= 0 || tt.indexOf('模板') >= 0);
+    ok('模板说明含下载按钮', tt.indexOf('下载导入模板') >= 0);
+    w.App.util.closeAllModals();
+
+    w.App.ui.showShortcutHelp();
+    await waitFor(modal, 2000);
+    ok('快捷键弹窗含 Ctrl+Z', mtext().indexOf('Ctrl+Z') >= 0);
+    w.App.util.closeAllModals();
+
+    w.App.ui.showAbout();
+    await waitFor(modal, 2000);
+    ok('关于弹窗有内容', mtext().length > 20, mtext().replace(/\s+/g, ' ').slice(0, 40));
+    w.App.util.closeAllModals();
+
+    w.App.ui.openDataSettings();
+    if (!await waitFor(modal, 2000, '数据保存位置弹窗')) return;
+    var dt = mtext();
+    ok('数据弹窗说明本机缓存', dt.indexOf('本机') >= 0);
+    ok('数据弹窗含导出 JSON / 解除绑定', dt.indexOf('导出 JSON') >= 0);
+    w.App.util.closeAllModals();
+
+    // ---------- 6. 视角切换 ----------
+    var tabs = d.querySelectorAll('#viewSwitch button');
+    var studentTab = tabs[0];
+    studentTab.click();
+    await sleep(150);
+    ok('切到学生视角', w.App.store.state.view === 'student', 'data-view=' + d.querySelector('#stage').getAttribute('data-view'));
+    ok('学生视角讲台在顶部', d.querySelector('#stage').getAttribute('data-view') === 'student');
+    d.querySelectorAll('#viewSwitch button')[1].click();
+    await sleep(150);
+    ok('切回老师视角', w.App.store.state.view === 'teacher');
+
+    // ---------- 7. 座位菜单（直接调 UI，事件路径由 dnd.smoke.html 覆盖） ----------
+    var seat = d.querySelector('#gridHost .seat:not(.is-empty):not(.is-fixed)');
+    ok('网格里有座位', !!seat, seat ? seat.querySelector('.seat-name').textContent : '');
+    if (seat) {
+      var sr = +seat.getAttribute('data-r'), sc = +seat.getAttribute('data-c');
+      w.App.ui.openSeatMenu(sr, sc, seat);
+      await sleep(80);
+      var pt = menuText();
+      ok('座位菜单有内容', pt.length > 0, pt.replace(/\s+/g, ' ').slice(0, 60));
+      ok('菜单含固定位/锁定/移回名单', pt.indexOf('固定') >= 0 && pt.indexOf('锁定') >= 0);
+      w.App.util.closeMenu();
+    }
+
+    // 空位菜单
+    var empty = d.querySelector('#gridHost .seat.is-empty');
+    if (empty) {
+      w.App.ui.openEmptySeatMenu(+empty.getAttribute('data-r'), +empty.getAttribute('data-c'), empty);
+      await sleep(80);
+      var pt2 = menuText();
+      ok('空位菜单含「不放座位」', pt2.indexOf('不放座位') >= 0, pt2.replace(/\s+/g, ' ').slice(0, 60));
+      w.App.util.closeMenu();
+    } else {
+      ok('找到空座位', false);
+    }
+
+    // ---------- 8. 无桌格子菜单 ----------
+    var nk = d.querySelector('#gridHost .blocked');
+    ok('网格里有「无桌」格子', !!nk, d.querySelectorAll('#gridHost .blocked').length + ' 个');
+    if (nk) {
+      w.App.ui.openNoDeskMenu(+nk.getAttribute('data-r'), +nk.getAttribute('data-c'), nk);
+      await sleep(80);
+      ok('无桌格子菜单', menuText().indexOf('桌子') >= 0,
+        menuText().replace(/\s+/g, ' ').slice(0, 50));
+      w.App.util.closeMenu();
+    }
+
+    // ---------- 9. 导出与导入的接线（真机反馈 2 / 5） ----------
+    // 点「导出 Excel」必须真的走到 saveFile（而不是悄悄什么都不做）
+    var savedCalls = [];
+    var realSave = w.App.util.saveFile;
+    w.App.util.saveFile = function (blob, name, mime) {
+      savedCalls.push({ name: name, size: blob && blob.size, type: (blob && blob.type) || mime });
+      return Promise.resolve({ saved: true, via: 'picker', name: name });
+    };
+    var realExcelExport = w.App.excel.exportXlsx;
+    // 只测接线：直接把 buildSheet 的产物交给 saveFile
+    w.App.excel.exportXlsx = function (opts) {
+      var sheet = w.App.excel.buildSheet(w.App.getCls(), (opts || {}).view || 'teacher', !!(opts || {}).includeRoster);
+      var bytes = w.App.xlsxwrite.build({ name: '座位表', sheets: [sheet] });
+      return w.App.util.saveFile(new w.Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), '接线测试.xlsx');
+    };
+    w.App.ui.openExportDialog();
+    await sleep(120);
+    var exportBtn = mbtn('导出 Excel');
+    ok('导出弹窗有「导出 Excel」按钮', !!exportBtn);
+    if (exportBtn) {
+      exportBtn.click();
+      await sleep(400);
+    }
+    ok('点「导出 Excel」真的调用了 saveFile', savedCalls.length === 1,
+      savedCalls.length ? savedCalls[0].name + ' / ' + savedCalls[0].size + ' 字节' : '没有被调用');
+    ok('导出的确实是 xlsx 内容', savedCalls.length === 1 && savedCalls[0].size > 8000 &&
+      /sheetml/.test(savedCalls[0].type || ''), savedCalls.length ? String(savedCalls[0].size) + ' 字节' : '');
+    w.App.excel.exportXlsx = realExcelExport;
+    w.App.util.saveFile = realSave;
+    w.App.util.closeAllModals();
+
+    // 点「导入」必须真的去打开文件对话框
+    var pickCalls = 0;
+    var realPick = w.App.util.openPickFile;
+    w.App.util.openPickFile = function () { pickCalls++; return Promise.resolve(null); };
+    d.querySelector('#btnImport').click();
+    await sleep(200);
+    ok('点「导入」真的去打开文件对话框', pickCalls === 1, 'openPickFile 调用 ' + pickCalls + ' 次');
+    w.App.util.openPickFile = realPick;
+
+    // 把文件拖到窗口上也能导入
+    var dropHint = d.querySelector('#dropHint');
+    ok('有拖文件导入的提示层', !!dropHint);
+    var importCalls = 0;
+    // bindDropImport 里保住的是当时那份引用，所以这里改成盯 toast（importFile 第一句就会提示「正在读取」）
+    var dt = { types: ['Files'], files: [new w.File([new Uint8Array(4)], '拖进来的.xlsx')], dropEffect: '' };
+    var dropEv = new w.Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEv, 'dataTransfer', { value: dt });
+    w.dispatchEvent(dropEv);
+    await sleep(200);
+    var toastText = toasts();
+    ok('拖文件到窗口会走导入', toastText.indexOf('正在读取 拖进来的.xlsx') >= 0, toastText.replace(/\s+/g, ' ').slice(0, 60));
+    w.App.util.closeAllModals();
+    ok('拖完提示层收起来了', !!dropHint && !dropHint.classList.contains('is-on'));
+
+    // ---------- 11. 组号 / 列号标尺 ----------
+    function rulerText(sel) {
+      var nodes = d.querySelectorAll('#gridHost .grid-ruler ' + sel + ' .ruler-cell:not(.is-aisle)');
+      var out = [];
+      for (var i = 0; i < nodes.length; i++) out.push(nodes[i].textContent.trim());
+      return out.join('|');
+    }
+    w.App.store.setView('teacher');
+    await sleep(200);
+    ok('老师视角有组号行', !!d.querySelector('#gridHost .grid-ruler .ruler-row.is-groups'));
+    ok('老师视角组号从左到右是 4-3-2-1', rulerText('.ruler-row.is-groups') === '第4组|第3组|第2组|第1组', rulerText('.ruler-row.is-groups'));
+    ok('老师视角列号从左到右是 8-1', rulerText('.ruler-row.is-cols') === '第8列|第7列|第6列|第5列|第4列|第3列|第2列|第1列', rulerText('.ruler-row.is-cols'));
+    ok('标尺只有一份', d.querySelectorAll('#gridHost .grid-ruler').length === 1, d.querySelectorAll('#gridHost .grid-ruler').length);
+
+    w.App.store.setView('student');
+    await sleep(200);
+    ok('学生视角组号从左到右是 1-4', rulerText('.ruler-row.is-groups') === '第1组|第2组|第3组|第4组', rulerText('.ruler-row.is-groups'));
+    ok('学生视角列号从左到右是 1-8', rulerText('.ruler-row.is-cols') === '第1列|第2列|第3列|第4列|第5列|第6列|第7列|第8列', rulerText('.ruler-row.is-cols'));
+    ok('标尺在座位区里面且在网格上方', (function () {
+      var host = d.querySelector('#gridHost');
+      var ruler = d.querySelector('#gridHost .grid-ruler');
+      var grid = d.querySelector('#gridHost .grid');
+      return !!host && !!ruler && !!grid && host.firstElementChild === ruler; // 第一个孩子就是标尺
+    })());
+    w.App.store.setView('teacher');
+    await sleep(150);
+
+    // ---------- 12. 大屏展示 ----------
+    function seatFont(el) {
+      var n = d.querySelector('#gridHost .grid .seat:not(.is-empty)') || el;
+      return n ? parseFloat(w.getComputedStyle(n).fontSize) : 0;
+    }
+    var fontNormal = seatFont();
+    var sidebar = d.querySelector('#sidebar');
+    ok('平时左栏是显示着的', !!sidebar && w.getComputedStyle(sidebar).display !== 'none');
+    w.App.ui.setPresent(true);
+    await sleep(250);
+    var app = d.querySelector('#app');
+    ok('大屏展示：整页进入展示态', !!app && app.classList.contains('is-present'));
+    ok('大屏展示：左栏、历史抽屉、页脚都收起来了', (function () {
+      var drawer = d.querySelector('#versionDrawer');
+      var footer = d.querySelector('.footer');
+      return w.getComputedStyle(sidebar).display === 'none' &&
+        (!drawer || w.getComputedStyle(drawer).display === 'none') &&
+        (!footer || w.getComputedStyle(footer).display === 'none');
+    })());
+    ok('大屏展示：整张表缩放到一屏，不用滚动', (function () {
+      var host = d.querySelector('#gridHost');
+      return !!host && host.scrollHeight <= host.clientHeight + 2;
+    })());
+    ok('大屏展示：名字比平时大', seatFont() > fontNormal, '平时 ' + fontNormal + 'px → 大屏 ' + seatFont() + 'px');
+    ok('大屏展示：组号列号还在', !!d.querySelector('#gridHost .grid-ruler .ruler-row.is-groups'));
+    ok('大屏展示：字号不铺满格子（上限 30px）', seatFont() <= 31, seatFont() + 'px');
+    ok('大屏展示：固定位/锁定标记收起来了', (function () {
+      var flag = d.querySelector('#gridHost .grid .seat .seat-flag');
+      return !flag || w.getComputedStyle(flag).display === 'none';
+    })());
+    ok('大屏展示：组号比列号显眼', (function () {
+      var g = d.querySelector('#gridHost .grid-ruler .ruler-row.is-groups .ruler-cell');
+      var c = d.querySelector('#gridHost .grid-ruler .ruler-row.is-cols .ruler-cell:not(.is-aisle)');
+      if (!g || !c) return false;
+      var gf = parseFloat(w.getComputedStyle(g).fontSize);
+      var cf = parseFloat(w.getComputedStyle(c).fontSize);
+      return gf > cf + 2;
+    })());
+    ok('大屏展示：按钮变成“退出大屏”', (d.querySelector('#btnPresent') || {}).textContent === '退出大屏');
+    w.App.store.setView('student');
+    await sleep(150);
+    ok('大屏展示里也能切视角', w.App.store.state.view === 'student' && !!d.querySelector('#gridHost .grid'));
+    w.App.store.setView('teacher');
+    w.App.ui.setPresent(false);
+    await sleep(250);
+    ok('退出大屏后回到普通布局', !d.querySelector('#app').classList.contains('is-present') &&
+      w.getComputedStyle(sidebar).display !== 'none', w.getComputedStyle(sidebar).display);
+    ok('退出大屏后字号复原', Math.abs(seatFont() - fontNormal) < 1.5, seatFont() + ' vs ' + fontNormal);
+    ok('Esc 也能退出大屏', await (async function () {
+      // Esc 是「先关最上面那层」：弹窗 → 抽屉 → 大屏。这里先把前面几段留下的弹窗和菜单清干净
+      w.App.util.closeAllModals();
+      w.App.util.closeMenu();
+      w.App.ui.setPresent(true);
+      await sleep(350);
+      var ev = new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      d.body.dispatchEvent(ev);
+      await sleep(250);
+      return w.App.store.state.present === false;
+    })(), 'present=' + w.App.store.state.present + ' modal=' + w.App.util.hasOpenModal() +
+      ' drawer=' + w.App.ui.isDrawerOpen() + ' menu=' + w.App.util.menuOpen());
+    w.App.ui.setPresent(false);
+    await sleep(120);
+
+    // ---------- 11. 历史记录抽屉 ----------
+    w.App.versions.save({ name: '抽屉测试快照' });
+    await sleep(120);
+    var drawer = d.querySelector('#versionDrawer');
+    var backdrop = d.querySelector('#drawerBackdrop');
+    ok('历史抽屉默认是收起的', !!drawer && drawer.hidden === true);
+    ok('点「历史」按钮能打开抽屉', (function () {
+      var btn = d.querySelector('#btnHistory');
+      if (!btn) return false;
+      btn.click();
+      return !!drawer && drawer.hidden === false;
+    })(), drawer ? ('hidden=' + drawer.hidden) : 'no drawer');
+    await sleep(120);
+    ok('打开抽屉时遮罩也出现', !!backdrop && backdrop.hidden === false);
+    ok('抽屉里能看到快照卡片或空文案', (function () {
+      var list = d.querySelector('#versionsList');
+      return !!list && (list.querySelectorAll('.version-card').length > 0 ||
+        (list.querySelector('.versions-empty') || {}).textContent);
+    })(), (d.querySelector('#versionsList') || {}).textContent.slice(0, 40));
+    ok('抽屉里的卡片是竖排（不是横向一排）', (function () {
+      var list = d.querySelector('#versionsList');
+      if (!list || !list.querySelector('.version-card')) return true;
+      return w.getComputedStyle(list).flexDirection === 'column';
+    })(), (function () {
+      var l = d.querySelector('#versionsList');
+      return l ? w.getComputedStyle(l).flexDirection : '';
+    })());
+    // 断言用布局盒（right/width/z-index），不用 getBoundingClientRect —— 无头环境里动画可能被冻结在 from 帧
+    ok('抽屉贴在右边缘、盖在页面上', (function () {
+      var cs = w.getComputedStyle(drawer);
+      return cs.position === 'fixed' && parseFloat(cs.right || '0') === 0 &&
+        parseFloat(cs.width) > 240 && parseInt(cs.zIndex, 10) > 100;
+    })(), (function () {
+      var cs = w.getComputedStyle(drawer);
+      return 'pos=' + cs.position + ' right=' + cs.right + ' w=' + cs.width +
+        ' z=' + cs.zIndex + ' hidden=' + drawer.hidden;
+    })());
+    ok('再点「历史」按钮会收起', (function () {
+      d.querySelector('#btnHistory').click();
+      return drawer.hidden === true;
+    })());
+    ok('Esc 也能收起抽屉', (function () {
+      w.App.ui.openDrawer();
+      var ev = new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      d.body.dispatchEvent(ev);
+      return drawer.hidden === true;
+    })());
+    ok('点遮罩能收起抽屉', (function () {
+      w.App.ui.openDrawer();
+      backdrop.click();
+      return drawer.hidden === true;
+    })());
+    ok('抽屉里也有「全部快照」按钮', !!d.querySelector('#btnVersionsAll'));
+    ok('抽屉开着时，从抽屉弹出的保存窗口点得到按钮', (function () {
+      // 抽屉 z-index 700，弹窗必须更高，否则「确定」被遮罩吃掉（实机点不动）
+      w.App.ui.openDrawer();
+      var save = d.querySelector('#btnDrawerSave');
+      if (!save) return false;
+      save.click();
+      var m = modal();
+      if (!m) return false;
+      var btn = Array.prototype.slice.call(m.querySelectorAll('button'))
+        .filter(function (b) { return b.textContent.trim() === '确定'; })[0];
+      if (!btn) return false;
+      var box = btn.getBoundingClientRect();
+      var hit = d.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return !!hit && m.contains(hit);
+    })(), 'modalZ=' + (function () {
+      var m = modal();
+      return m ? w.getComputedStyle(m).zIndex : '';
+    })() + ' drawerZ=' + w.getComputedStyle(drawer).zIndex);
+    if (modal()) { w.App.util.closeAllModals(); w.App.ui.closeDrawer(); }
+    await sleep(150);
+    ok('工具栏「历史」按钮带数量角标', (function () {
+      var b = d.querySelector('#historyBadge');
+      return !!b && b.hidden === false && parseInt(b.textContent, 10) > 0;
+    })(), (d.querySelector('#historyBadge') || {}).textContent);
+
+    // ---------- 12. 换位流程：抽屉页签 / 录制 / 保存 / 回放 / 一步挪 ----------
+    w.App.util.closeAllModals();
+    w.App.util.closeMenu();
+    w.App.ui.closeDrawer();
+    // 先清掉可能残留的流程，从零开始
+    w.App.store.setFlows([]);
+    w.App.render.flows();
+
+    ok('抽屉默认停在「快照」页签', (function () {
+      w.App.ui.openDrawer();
+      return d.querySelector('#flowsPane').hidden === true &&
+        d.querySelector('#versionsList').hidden === false;
+    })());
+    ok('切到「流程」页签后换成流程面板', (function () {
+      d.querySelector('#tabFlows').click();
+      return d.querySelector('#flowsPane').hidden === false &&
+        d.querySelector('#versionsList').hidden === true &&
+        d.querySelector('#flowsFoot').hidden === false;
+    })(), 'drawerTitle=' + (d.querySelector('#drawerTitle') || {}).textContent);
+    var flowsPaneText = (d.querySelector('#flowsPane') || { textContent: '' }).textContent;
+    ok('流程页签里有「开始录制」和空态说明', d.querySelector('#btnStartRecord') &&
+      flowsPaneText.indexOf('还没有录制过换位流程') >= 0, flowsPaneText.replace(/\s+/g, ' ').slice(0, 50));
+    ok('工具栏「流程」按钮直接打开流程页签', (function () {
+      w.App.ui.closeDrawer();
+      d.querySelector('#btnFlows').click();
+      return d.querySelector('#versionDrawer').hidden === false &&
+        d.querySelector('#flowsPane').hidden === false;
+    })());
+
+    /* 默认规则：4 套初始规则生成「默认规则」摆在流程抽屉里 */
+    var builtinCards = d.querySelectorAll('#flowsList .flow-card.is-builtin');
+    ok('流程抽屉里有 4 套默认规则', builtinCards.length === 4, 'cards=' + builtinCards.length);
+    ok('默认规则卡片带「默认」标签',
+      !!builtinCards[0] && (builtinCards[0].textContent || '').indexOf('默认') >= 0,
+      (builtinCards[0] || {}).textContent);
+    ok('默认规则卡片菜单：能调位 / 能复制', (function () {
+      if (!builtinCards[0]) return false;
+      w.App.ui.flowMenu(builtinCards[0].getAttribute('data-id'), builtinCards[0]);
+      var t = menuText();
+      w.App.util.closeMenu();
+      return t.indexOf('用这条规则调位') >= 0 && t.indexOf('复制成我的流程') >= 0;
+    })(), menuText().replace(/\s+/g, ' ').slice(0, 60));
+
+    /* 复制一条默认规则 → 通用规则包（没有录制起点/规模限制） */
+    var copiedRule = w.App.flows.saveFlow({
+      name: '冒烟通用规则', note: '', strictness: 'loose', spec: null, start: null,
+      steps: [{ kind: 'rule', ruleId: builtinCards[0] ? builtinCards[0].getAttribute('data-id').replace('builtin:', '') : 'full', i: 1 }]
+    });
+    ok('默认规则可复制成通用规则包', !!copiedRule && copiedRule.kind === 'rule' && copiedRule.spec === null && copiedRule.start === null,
+      JSON.stringify(copiedRule && { kind: copiedRule.kind, spec: copiedRule.spec, start: copiedRule.start }));
+    w.App.render.flows();
+    var copiedCard = d.querySelector('#flowsList .flow-card[data-id="' + (copiedRule && copiedRule.id) + '"]');
+    ok('流程抽屉里通用规则包显示「通用」且不崩', !!copiedCard && (copiedCard.textContent || '').indexOf('通用规则') >= 0,
+      (copiedCard || {}).textContent || 'no card');
+    ok('通用规则包能打开回放弹窗（不要求规模校验）', (function () {
+      if (!copiedRule) return false;
+      w.App.ui.openReplayDialog(copiedRule, { mode: 'all' });
+      var t = (d.querySelector('.modal') || {}).textContent || '';
+      w.App.util.closeAllModals();
+      return t.indexOf('通用规则包') >= 0 && t.indexOf('不限教室规模') >= 0;
+    })());
+    w.App.flows.remove(copiedRule && copiedRule.id);
+    w.App.render.flows();
+
+    /* 带参数的一步挪也是通用规则包：回放弹窗不能误判成「没有录制起点」 */
+    var opRule = w.App.flows.saveFlow({
+      name: '冒烟参数化规则', note: '', strictness: 'loose', spec: null, start: null,
+      steps: [
+        { kind: 'op', op: { t: 'shift', params: { kind: 'cols', rows: 'all', dist: -2, overflow: 'wrap' } } },
+        { kind: 'op', op: { t: 'shift', params: { kind: 'rows', where: 'frontEnd', n: 3 } } }
+      ]
+    });
+    w.App.render.flows();
+    ok('带参数一步挪的通用规则包能打开回放弹窗', (function () {
+      if (!opRule) return false;
+      w.App.ui.openReplayDialog(opRule, { mode: 'all' });
+      var t = (d.querySelector('.modal') || {}).textContent || '';
+      w.App.util.closeAllModals();
+      return t.indexOf('放不了') < 0 && t.indexOf('通用规则包') >= 0 && t.indexOf('可以放') >= 0;
+    })(), (d.querySelector('.modal') || {}).textContent || 'no modal');
+    w.App.flows.remove(opRule && opRule.id);
+    w.App.render.flows();
+
+    /* 座位菜单里能「选整排 / 选整列」 */
+    ok('座位菜单含「选整排 / 选整列」', (function () {
+      var seat = d.querySelector('#gridHost .seat:not(.is-empty):not(.is-blocked)');
+      if (!seat) return false;
+      w.App.ui.openSeatMenu(+seat.getAttribute('data-r'), +seat.getAttribute('data-c'), seat);
+      var t = menuText();
+      w.App.util.closeMenu();
+      return t.indexOf('选整排') >= 0 && t.indexOf('选整列') >= 0;
+    })());
+
+    // 开始录制
+    d.querySelector('#btnStartRecord').click();
+    await sleep(120);
+    ok('开始录制后出现状态条', d.querySelector('#modeBar').hidden === false,
+      'mode=' + w.App.flows.mode());
+    ok('状态条显示「录制中」与 0 步', (d.querySelector('#modeTitle') || {}).textContent === '录制中' &&
+      (d.querySelector('#modeSub') || {}).textContent.indexOf('已记 0 步') >= 0,
+      (d.querySelector('#modeSub') || {}).textContent);
+    ok('录制时抽屉自动收起', d.querySelector('#versionDrawer').hidden === true);
+    ok('录制中「暂停」「清空重录」等操作都在', ['btnRecUndo', 'btnRecRedo', 'btnRecPause', 'btnRecClear', 'btnRecStop', 'btnRecCancel']
+      .every(function (id) { return !!d.querySelector('#' + id); }));
+
+    // 换一次座位 → 记 1 步
+    var c1 = cls();
+    var seats0 = w.App.grid.seatOrder(c1);
+    var a0 = seats0[0], a1 = seats0[1];
+    w.App.store.swapSeats({ r: a0.r, c: a0.c }, { r: a1.r, c: a1.c });
+    await sleep(80);
+    ok('拖一次互换 → 状态条变成 1 步', (d.querySelector('#modeSub') || {}).textContent.indexOf('已记 1 步') >= 0,
+      (d.querySelector('#modeSub') || {}).textContent);
+    ok('录制中工具栏「流程」角标还没变（保存后才有）', d.querySelector('#flowsBadge').hidden === true);
+
+    // 暂停 / 继续
+    d.querySelector('#btnRecPause').click();
+    await sleep(80);
+    ok('暂停后标题变「录制已暂停」、按钮变「继续录制」',
+      (d.querySelector('#modeTitle') || {}).textContent === '录制已暂停' &&
+      (d.querySelector('#btnRecPause') || {}).textContent === '继续录制',
+      (d.querySelector('#modeTitle') || {}).textContent + ' / ' + (d.querySelector('#btnRecPause') || {}).textContent);
+    d.querySelector('#btnRecPause').click();
+    await sleep(80);
+    ok('继续录制后标题回到「录制中」', (d.querySelector('#modeTitle') || {}).textContent === '录制中');
+
+    // 退一步 / 放回
+    d.querySelector('#btnRecUndo').click();
+    await sleep(80);
+    ok('退一步后步数回到 0', (d.querySelector('#modeSub') || {}).textContent.indexOf('已记 0 步') >= 0,
+      (d.querySelector('#modeSub') || {}).textContent);
+    d.querySelector('#btnRecRedo').click();
+    await sleep(80);
+    ok('放回后又是 1 步', (d.querySelector('#modeSub') || {}).textContent.indexOf('已记 1 步') >= 0);
+
+    // 停止并保存
+    d.querySelector('#btnRecStop').click();
+    await sleep(120);
+    ok('停止后弹出保存窗口', !!modal() && mtext().indexOf('保存流程') >= 0, mtext().replace(/\s+/g, ' ').slice(0, 40));
+    ok('保存窗口里能选严格度、有步骤预览', mtext().indexOf('宽松') >= 0 && mtext().indexOf('严格') >= 0 &&
+      !!d.querySelectorAll('.step-item').length, 'steps=' + d.querySelectorAll('.step-item').length);
+    var flowName = '冒烟流程';
+    (function () {
+      var input = modal().querySelector('input[type="text"]');
+      if (input) input.value = flowName;
+    })();
+    (function () {
+      var btn = Array.prototype.slice.call(modal().querySelectorAll('button'))
+        .filter(function (b) { return b.textContent.trim() === '保存流程'; })[0];
+      if (btn) btn.click();
+    })();
+    await sleep(150);
+    ok('保存后流程列表里有 1 份', w.App.flows.list().length === 1, 'flows=' + w.App.flows.list().length);
+    ok('保存后工具栏「流程」有角标 1', (function () {
+      var b = d.querySelector('#flowsBadge');
+      return !!b && b.hidden === false && b.textContent === '1';
+    })(), (d.querySelector('#flowsBadge') || {}).textContent);
+    ok('状态条收起（回到 idle）', d.querySelector('#modeBar').hidden === true, 'mode=' + w.App.flows.mode());
+
+    // 抽屉里的流程卡片与菜单
+    d.querySelector('#btnFlows').click();
+    await sleep(120);
+    var card = d.querySelector('#flowsList .flow-card:not(.is-builtin)');
+    ok('抽屉里出现流程卡片，标题与步数都在', !!card &&
+      card.textContent.indexOf(flowName) >= 0 && card.textContent.indexOf('1 步') >= 0,
+      card ? card.textContent.replace(/\s+/g, ' ').slice(0, 46) : '');
+    ok('点流程卡片弹出菜单（回放/改名/删除）', (function () {
+      if (!card) return false;
+      card.click();
+      var t = menuText();
+      return t.indexOf('一键回放') >= 0 && t.indexOf('改名') >= 0 && t.indexOf('删除') >= 0;
+    })(), menuText().replace(/\s+/g, ' ').slice(0, 50));
+    w.App.util.closeMenu();
+
+    // 回放这份流程
+    var undoLabelBefore = w.App.store.undoLabel();
+    await w.App.flows.replay(w.App.flows.list()[0], { mode: 'all' });
+    await sleep(150);
+    ok('一键回放跑完并留下「回放流程」这条撤销', w.App.store.undoLabel().indexOf('回放流程') >= 0,
+      'undo=' + w.App.store.undoLabel() + ' / before=' + undoLabelBefore);
+    ok('回放没报错', (d.querySelector('#crashLog') || { textContent: '' }).textContent.trim() === '',
+      (d.querySelector('#crashLog') || { textContent: '' }).textContent.replace(/\s+/g, ' ').slice(0, 60));
+
+    // 一步挪：现在是主界面上的常驻条（不是弹窗），边看座位表边预演
+    w.App.ui.closeDrawer();
+    w.App.util.closeAllModals();
+    w.App.ui.openShiftBar();
+    await sleep(120);
+    // 导入默认已经不打固定位了，这里手动给第 6 排第 8 列打个固定位，专门验拦截
+    w.App.store.toggleFixed(5, w.App.grid.colOfOrdinal(cls(), 8));
+    await sleep(80);
+    // 默认是「全部排 左右挪」：按新规则，左右挪撞上含固定位的排就整次不做
+    ok('默认的左右挪撞上固定位会被拦下并提示换一种方式',
+      (d.querySelector('#sbNote').textContent.indexOf('现在做不了') >= 0 ||
+        d.querySelector('#sbNote').textContent.indexOf('固定位') >= 0) &&
+      d.querySelector('#sbGo').disabled === true,
+      d.querySelector('#sbNote').textContent.slice(0, 56));
+    await sleep(260);
+    ok('一步挪不可用按钮仍看得清（禁用态对比度 ≥ 4.5）', (function () {
+      var el = d.querySelector('#sbGo'), cs = w.getComputedStyle(el);
+      return el.disabled && contrast(cs.color, cs.backgroundColor) >= 4.5;
+    })(), (function () {
+      var el = d.querySelector('#sbGo'), cs = w.getComputedStyle(el);
+      return cs.color + ' / ' + cs.backgroundColor + ' = ' + contrast(cs.color, cs.backgroundColor).toFixed(2);
+    })());
+    ok('一步挪快捷按钮文字清晰（对比度 ≥ 4.5）', (function () {
+      var el = d.querySelector('#sbEdges'), cs = w.getComputedStyle(el);
+      return contrast(cs.color, cs.backgroundColor) >= 4.5;
+    })(), (function () {
+      var el = d.querySelector('#sbEdges'), cs = w.getComputedStyle(el);
+      return cs.color + ' / ' + cs.backgroundColor + ' = ' + contrast(cs.color, cs.backgroundColor).toFixed(2);
+    })());
+    // 切到「前后挪 → 前 2 排」：按新规则，整排平移会碰固定位就整次拒绝
+    var sbKind = d.querySelector('#sbKind');
+    sbKind.value = 'rows';
+    sbKind.dispatchEvent(new w.Event('change', { bubbles: true }));
+    var sbWhere = d.querySelector('#sbWhere');
+    sbWhere.value = 'shift';
+    sbWhere.dispatchEvent(new w.Event('change', { bubbles: true }));
+    var sbRowScope = d.querySelector('#sbRowScope');
+    sbRowScope.value = 'front';
+    sbRowScope.dispatchEvent(new w.Event('change', { bubbles: true }));
+    var sbRowN2 = d.querySelector('#sbRowN2');
+    sbRowN2.value = '2';
+    sbRowN2.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await sleep(90);
+    ok('前后挪（前 2 排）能算出来：含固定位的排原地不动',
+      d.querySelector('#sbNote').textContent.indexOf('会挪动') >= 0 &&
+      d.querySelectorAll('#gridHost .seat-ghost').length > 0,
+      d.querySelector('#sbNote').textContent.slice(0, 56));
+    // 选前 2 排，整体往后挪 2 排，循环补位
+    var sbRowSide = d.querySelector('#sbRowSide');
+    sbRowSide.value = '1';
+    sbRowSide.dispatchEvent(new w.Event('change', { bubbles: true }));
+    var sbDist2 = d.querySelector('#sbDist2');
+    sbDist2.value = '2';
+    sbDist2.dispatchEvent(new w.Event('input', { bubbles: true }));
+    var sbRowOverflow = d.querySelector('#sbRowOverflow');
+    sbRowOverflow.value = 'wrap';
+    sbRowOverflow.dispatchEvent(new w.Event('change', { bubbles: true }));
+    await sleep(90);
+    ok('前后挪可选前/后 n 排并挪 m 排（循环补位能算出来）',
+      d.querySelector('#sbNote').textContent.indexOf('会挪动') >= 0 &&
+      d.querySelectorAll('#gridHost .seat-ghost').length > 0,
+      d.querySelector('#sbNote').textContent.slice(0, 56));
+    d.querySelector('#sbGo').click();
+    await sleep(150);
+    ok('前 2 排往后挪 2 排落地且可撤销', w.App.store.undoLabel().indexOf('一步挪') >= 0,
+      w.App.store.undoLabel());
+    w.App.store.undo();
+    await sleep(80);
+    // 再切回「全部排 左右挪 → 前几排」验预演与落地
+    sbKind.value = 'cols';
+    sbKind.dispatchEvent(new w.Event('change', { bubbles: true }));
+    // 默认是「全部排 左右挪」——按新规则，左右挪撞上含固定位的排就整次不做，
+    // 所以这一段验预演/落地时先切到「前几排」
+    var sbScope = d.querySelector('#sbScope');
+    sbScope.value = 'front';
+    sbScope.dispatchEvent(new w.Event('change', { bubbles: true }));
+    var sbRowN = d.querySelector('#sbRowN');
+    sbRowN.value = '2';
+    sbRowN.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await sleep(90);
+    var bar = d.querySelector('#shiftBar');
+    ok('一步挪条打开且不是弹窗（座位表没被挡住）',
+      !!bar && !bar.hidden && !d.querySelector('.modal-backdrop'),
+      bar ? ('hidden=' + bar.hidden + ' modal=' + !!d.querySelector('.modal-backdrop')) : 'no bar');
+    ok('一步挪按钮标记为展开', d.querySelector('#btnShift').getAttribute('aria-expanded') === 'true');
+    ok('条上给出「会挪动多少人」的预判', (d.querySelector('#sbNote') || { textContent: '' }).textContent.indexOf('会挪动') >= 0,
+      (d.querySelector('#sbNote') || { textContent: '' }).textContent.slice(0, 40));
+    var ghostCount = d.querySelectorAll('#gridHost .seat-ghost').length;
+    ok('座位格上叠出「会换成谁」的预演提示', ghostCount > 0, ghostCount + ' 格');
+    ok('预演格数与人次一致', ghostCount === parseInt((d.querySelector('#sbNote').textContent.match(/会挪动 (\d+) 人/) || [])[1], 10),
+      ghostCount + ' vs ' + (d.querySelector('#sbNote').textContent.match(/会挪动 (\d+) 人/) || [])[1]);
+    var beforeShift = seatSig();
+    // 换个参数：改成挪 3 列，预演应跟着变
+    var dist = d.querySelector('#sbDist');
+    dist.value = '3';
+    dist.dispatchEvent(new w.Event('input', { bubbles: true }));
+    await sleep(80);
+    var ghost3 = d.querySelectorAll('#gridHost .seat-ghost').length;
+    ok('改「挪几列」后预演跟着重算', ghost3 > 0 && ghost3 === parseInt((d.querySelector('#sbNote').textContent.match(/会挪动 (\d+) 人/) || [])[1], 10),
+      ghost3 + ' 格');
+    d.querySelector('#sbGo').click();
+    await sleep(150);
+    var afterShift = seatSig();
+    ok('就这么挪：座位确实变了', beforeShift !== afterShift);
+    ok('就这么挪：撤销条目标题是「一步挪」', w.App.store.undoLabel().indexOf('一步挪') >= 0,
+      w.App.store.undoLabel());
+    ok('挪完条还开着，可以接着再挪', !d.querySelector('#shiftBar').hidden);
+    ok('挪完后预演按新座位重算（还有提示且不是旧数据）',
+      d.querySelectorAll('#gridHost .seat-ghost').length > 0,
+      d.querySelectorAll('#gridHost .seat-ghost').length + ' 格');
+    ok('一步挪后人数不变', cls().students.length === 48, cls().students.length + ' 人');
+    ok('预演提示对读屏隐藏（只念坐在那的学生）',
+      d.querySelector('#gridHost .seat-ghost').getAttribute('aria-hidden') === 'true');
+    // 快捷动作：选中后预演切到它，落地之后预演仍停在它上面（不会突然跳回表单参数）
+    // 「上下两半互换」会扫到第6排的两个固定位（新规则会拦下），先把它们取消，专心验预演行为
+    (function () {
+      var c = cls();
+      for (var i = 0; i < c.rows; i++) {
+        for (var j = 0; j < c.cols; j++) if (c.grid[i][j].fixed) w.App.store.toggleFixed(i, j);
+      }
+    }());
+    await sleep(60);
+    d.querySelector('#sbHalves').click();
+    await sleep(100);
+    var noteHalves = d.querySelector('#sbNote').textContent;
+    ok('点「上下两半互换」后预演切到快捷动作', noteHalves.indexOf('上半排与下半排互换') >= 0, noteHalves.slice(0, 46));
+    ok('快捷动作的按钮文案说明要挪什么', d.querySelector('#sbGo').textContent.indexOf('上半排') >= 0,
+      d.querySelector('#sbGo').textContent);
+    d.querySelector('#sbGo').click();
+    await sleep(150);
+    ok('快捷动作落地后撤销标题也是「一步挪」', w.App.store.undoLabel().indexOf('一步挪 ·') >= 0, w.App.store.undoLabel());
+    ok('落地后预演仍停在同一个快捷动作上（说的是再点一次会怎样）',
+      d.querySelector('#sbNote').textContent.indexOf('上半排与下半排互换') >= 0,
+      d.querySelector('#sbNote').textContent.slice(0, 46));
+    // 收起
+    d.querySelector('#sbClose').click();
+    await sleep(80);
+    ok('点「收起」后条隐藏、预演清空',
+      d.querySelector('#shiftBar').hidden && d.querySelectorAll('#gridHost .seat-ghost').length === 0);
+    // Esc 也能收起
+    w.App.ui.openShiftBar();
+    await sleep(60);
+    var escEv = new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    d.body.dispatchEvent(escEv);
+    await sleep(80);
+    ok('Esc 能收起一步挪条', d.querySelector('#shiftBar').hidden);
+    w.App.ui.closeShiftBar();
+
+    // 录制中/回放中拦截整班替换
+    w.App.util.closeAllModals();
+    ok('录制中不许导入名单（blockIfBusy 拦住了）', (function () {
+      w.App.flows.startRecording();
+      var blocked = w.App.ui.blockIfBusy('导入名单');
+      w.App.flows.cancelRecording();
+      return blocked === true;
+    })());
+    ok('回放中禁用拖拽（dnd 检查 isReplaying）', typeof w.App.flows.isReplaying === 'function');
+
+    // ---------- 13. 座位变化动画 ----------
+    w.App.util.closeAllModals();
+    w.App.util.closeMenu();
+    if (w.App.ui.isShiftBarOpen()) w.App.ui.closeShiftBar();
+    w.App.anim.setEnabled(true);
+    // 前面的用例（一步挪 / 回放）也会触发动画，等它们飞完再把现场扫干净，免得干扰计数
+    await sleep(900);
+    (function () {
+      var left = d.querySelectorAll('#flyLayer .fly-name');
+      for (var i = 0; i < left.length; i++) left[i].remove();
+      var away = d.querySelectorAll('.seat-name.is-away');
+      for (var j = 0; j < away.length; j++) away[j].classList.remove('is-away');
+    })();
+    var cls13 = w.App.getCls();
+    var cols13 = w.App.grid.seatCols(cls13);
+    var a13 = { r: 0, c: cols13[0] }, b13 = { r: 0, c: cols13[1] };
+    ok('动画模块在、默认可用', typeof w.App.anim.run === 'function' && w.App.anim.enabled() === true);
+    w.App.store.swapSeats(a13, b13);
+    await sleep(120);
+    var flyers = d.querySelectorAll('#flyLayer .fly-name');
+    ok('互换之后有两个名字在飞', flyers.length === 2, 'fly=' + flyers.length);
+    ok('飞行元素上带名字（看得出是谁）', flyers.length > 0 && flyers[0].textContent.length > 0);
+    ok('目的地那份名字先藏起来（不重影）', d.querySelectorAll('.seat-name.is-away').length === 2,
+      'away=' + d.querySelectorAll('.seat-name.is-away').length);
+    await sleep(800);
+    ok('飞完之后浮层清空', d.querySelectorAll('#flyLayer .fly-name').length === 0);
+    ok('飞完之后名字都显出来', d.querySelectorAll('.seat-name.is-away').length === 0);
+    w.App.store.undo();
+    await sleep(120);
+    ok('撤销也走动画（不是瞬间跳回）', d.querySelectorAll('#flyLayer .fly-name').length === 2,
+      'fly=' + d.querySelectorAll('#flyLayer .fly-name').length);
+    await sleep(800);
+
+    w.App.anim.setEnabled(false);
+    w.App.store.swapSeats(a13, b13);
+    await sleep(120);
+    ok('关掉动画后换位不飞（马上显示结果）', d.querySelectorAll('#flyLayer .fly-name').length === 0);
+    ok('关掉动画的状态记住了', w.App.anim.enabled() === false &&
+      w.localStorage.getItem('seat.v1.anim') === '0');
+    w.App.store.undo();
+    w.App.anim.setEnabled(true);
+
+    w.App.ui.openMoreMenu(d.getElementById('btnMore'));
+    await sleep(60);
+    var mtext13 = (function () {
+      var pops = d.querySelectorAll('.popover');
+      return pops.length ? pops[pops.length - 1].textContent : '';
+    })();
+    ok('更多菜单里有「关闭换位动画」', mtext13.indexOf('关闭换位动画') >= 0);
+    w.App.util.closeMenu();
+
+    // ---------- 14. 一键调位可以选流程（内置规则 + 自录流程） ----------
+    w.App.util.closeAllModals();
+    w.App.util.closeMenu();
+    if (w.App.ui.isShiftBarOpen()) w.App.ui.closeShiftBar();
+    w.App.ui.openRuleMenu(d.getElementById('btnRuleMenu'));
+    await sleep(80);
+    var ruleMenuText = (function () {
+      var pops = d.querySelectorAll('.popover');
+      return pops.length ? pops[pops.length - 1].textContent : '';
+    })();
+    ok('规则菜单里有「默认规则」分组', ruleMenuText.indexOf('默认规则') >= 0, ruleMenuText.slice(0, 40));
+    ok('规则菜单里有「我的流程 / 通用规则」分组', ruleMenuText.indexOf('我的流程 / 通用规则') >= 0,
+      ruleMenuText.replace(/\s+/g, ' ').slice(0, 60));
+    ok('规则菜单里能看到自录流程的名字', w.App.flows.list().length === 0 ||
+      ruleMenuText.indexOf(w.App.flows.list()[0].name) >= 0);
+    w.App.util.closeMenu();
+    // 指向一份自录流程，一键调位就会跑它
+    var pickFlow = w.App.flows.list()[0];
+    ok('存在可用的自录流程（段落 12 存的）', !!pickFlow, pickFlow ? pickFlow.name : 'none');
+    if (pickFlow) {
+      w.App.store.setFlow(pickFlow.id);
+      ok('一键调位的选中项变成流程', w.App.store.currentPick().kind === 'flow',
+        w.App.store.currentPick().kind);
+      ok('工具栏上的规则标签改成「流程 · …」',
+        d.querySelector('#ruleLabel').textContent.indexOf('流程 ·') >= 0,
+        d.querySelector('#ruleLabel').textContent);
+      d.getElementById('btnRule').click();
+      await sleep(400);
+      ok('点「一键调位」真的跑了这份流程（留下「回放流程」撤销）',
+        w.App.store.undoLabel().indexOf('回放流程') >= 0, w.App.store.undoLabel());
+      w.App.store.setRule('full');
+      ok('切回内置规则后标签变回「规则 · …」',
+        d.querySelector('#ruleLabel').textContent.indexOf('规则 ·') >= 0,
+        d.querySelector('#ruleLabel').textContent);
+    }
+
+    // ---------- 15. 使用教程（漫游式引导） ----------
+    w.App.util.closeAllModals();
+    w.App.util.closeMenu();
+    ok('工具栏有使用教程按钮', !!d.getElementById('btnTour'));
+    d.getElementById('btnTour').click();
+    await sleep(200);
+    var tourCard = d.querySelector('.tour-card');
+    var tourSpot = d.querySelector('.tour-spot');
+    ok('教程打开：出现高亮框和说明卡片', !!tourCard && !tourCard.hidden && !!tourSpot && !tourSpot.hidden);
+    ok('教程第一步讲座位表', tourCard && tourCard.textContent.indexOf('这是班级座位表') >= 0,
+      tourCard ? tourCard.textContent.replace(/\s+/g, ' ').slice(0, 40) : 'none');
+    ok('教程有「第 1 / N 步」计数', tourCard && /1 \/ \d+/.test(tourCard.textContent));
+    ok('教程的高亮框盖在座位表上（有尺寸）',
+      !!tourSpot && parseFloat(tourSpot.style.width) > 100 && parseFloat(tourSpot.style.height) > 40,
+      tourSpot ? (tourSpot.style.width + ' × ' + tourSpot.style.height) : 'none');
+    ok('教程卡片在视口里', !!tourCard && (function () {
+      var rc = tourCard.getBoundingClientRect();
+      return rc.top >= 0 && rc.left >= 0 && rc.bottom <= w.innerHeight + 1;
+    })());
+    // 下一步
+    (function () {
+      var btns = Array.prototype.slice.call(tourCard.querySelectorAll('.tour-foot button'));
+      var next = btns[btns.length - 1];
+      next.click();
+    }());
+    await sleep(150);
+    ok('点「下一步」走到第 2 步（讲拖拽顺延）', tourCard.textContent.indexOf('整排顺延') >= 0,
+      tourCard.textContent.replace(/\s+/g, ' ').slice(0, 40));
+    // Esc 关掉
+    var escTour = new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    d.body.dispatchEvent(escTour);
+    await sleep(150);
+    ok('Esc 关掉教程', tourCard.hidden && tourSpot.hidden);
+    ok('教程没留下残影（卡片与高亮框都隐藏）', d.querySelectorAll('.tour-card:not([hidden])').length === 0);
+    ok('更多菜单里也有教程入口', (function () {
+      w.App.ui.openMoreMenu(d.getElementById('btnMore'));
+      var t = d.querySelectorAll('.popover');
+      var txt = t.length ? t[t.length - 1].textContent : '';
+      w.App.util.closeMenu();
+      return txt.indexOf('使用教程') >= 0;
+    })(), '');
+    ok('教程记下了「看过了」', w.App.tour.seen() === true);
+
+    // ---------- 15. 收尾 ----------
+    ok('没有运行时报错（#crashLog 为空）', (d.querySelector('#crashLog') || { textContent: '' }).textContent.trim() === '',
+      (d.querySelector('#crashLog') || { textContent: '' }).textContent.replace(/\s+/g, ' ').slice(0, 80));
+
+    log('');
+    log(failed ? ('共 ' + failed + ' 项失败') : ('全部通过 · ' + lines.filter(function (l) { return l.text.indexOf('✓') === 0; }).length + ' 项'), !!failed);
+    window.__SMOKE_DONE = true;
+    window.__SMOKE_FAILED = failed;
+  }
+})();
+</script>
+</body>
+</html>

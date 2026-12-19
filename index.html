@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>班级座位表</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6f4f'/%3E%3Cg fill='%23fff'%3E%3Crect x='12' y='14' width='10' height='10' rx='2'/%3E%3Crect x='27' y='14' width='10' height='10' rx='2'/%3E%3Crect x='42' y='14' width='10' height='10' rx='2'/%3E%3Crect x='12' y='28' width='10' height='10' rx='2'/%3E%3Crect x='27' y='28' width='10' height='10' rx='2'/%3E%3Crect x='42' y='28' width='10' height='10' rx='2'/%3E%3Crect x='12' y='42' width='10' height='10' rx='2'/%3E%3Crect x='27' y='42' width='10' height='10' rx='2'/%3E%3Crect x='42' y='42' width='10' height='10' rx='2'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<div class="banner" id="banner" hidden>
+  <span class="banner-icon">!</span>
+  <span class="banner-text" id="bannerText"></span>
+  <button class="banner-btn" id="bannerAction">重新连接</button>
+  <button class="banner-x" id="bannerClose" title="关闭">×</button>
+</div>
+
+<div class="app" id="app">
+  <header class="toolbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" fill="currentColor" opacity=".9"/></svg>
+      </div>
+      <div class="brand-text">
+        <h1 id="className" title="点击修改班级名称">我的班级</h1>
+        <p class="sub" id="metaLine">7 排 × 8 列</p>
+      </div>
+    </div>
+
+    <div class="toolbar-main">
+      <div class="segmented" id="viewSwitch" role="tablist" aria-label="视角">
+        <button type="button" data-view="student" role="tab">学生视角</button>
+        <button type="button" data-view="teacher" role="tab">老师视角</button>
+      </div>
+
+      <div class="btn-split">
+        <button class="btn btn-accent" id="btnRule" title="按当前规则重新排座">一键调位</button>
+        <button class="btn btn-accent btn-caret" id="btnRuleMenu" title="选择规则" aria-haspopup="true">▾</button>
+        <button class="btn" id="btnShift" title="一步挪：在主界面上直接整片平移座位，边看边挪" aria-expanded="false">一步挪</button>
+      </div>
+
+      <button class="btn" id="btnImport" title="从 Excel 或 JSON 导入">导入</button>
+      <button class="btn" id="btnExport" title="导出 Excel / JSON">导出</button>
+
+      <div class="btn-group" title="撤销 / 重做">
+        <button class="btn btn-icon" id="btnUndo" aria-label="撤销">↶</button>
+        <button class="btn btn-icon" id="btnRedo" aria-label="重做">↷</button>
+      </div>
+
+      <button class="btn" id="btnFlows" title="换位流程：录一段手动换座，以后一键重来" aria-haspopup="true">流程<span class="btn-badge" id="flowsBadge" hidden>0</span></button>
+      <button class="btn" id="btnHistory" title="历史记录：座位快照与自动备份" aria-haspopup="true">历史<span class="btn-badge" id="historyBadge" hidden>0</span></button>
+      <button class="btn" id="btnPresent" title="大屏展示：整张座位表铺满屏幕，方便教室里给同学看（Esc 退出）">大屏展示</button>
+      <button class="btn btn-icon" id="btnTour" title="使用教程：一步步带你认识这个工具" aria-label="使用教程">?</button>
+      <button class="btn btn-icon" id="btnMore" aria-label="更多" aria-haspopup="true">⋯</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="panel-head">
+        <h2>学生名单</h2>
+        <span class="count" id="rosterCount">0 人</span>
+      </div>
+      <div class="search-wrap">
+        <input type="search" id="search" placeholder="搜索姓名" autocomplete="off">
+      </div>
+      <div class="roster-scroll" id="rosterScroll">
+        <div class="roster-section" id="rosterSeated"></div>
+        <div class="roster-section" id="rosterUnseated"></div>
+      </div>
+      <div class="panel-foot">
+        <button class="btn btn-block" id="btnAddStudent">＋ 添加学生</button>
+      </div>
+    </aside>
+
+    <section class="stage-wrap">
+      <div class="stage-bar">
+        <span class="pill" id="ruleLabel">规则 · 前后+左右</span>
+        <span class="pill pill-quiet" id="viewLabel">老师视角</span>
+        <span class="pill pill-quiet" id="seatStat">0/0 已入座</span>
+        <span class="spacer"></span>
+        <span class="save-state" id="saveState">已保存</span>
+      </div>
+
+      <div class="shift-bar" id="shiftBar" hidden>
+        <span class="sb-title">一步挪</span>
+        <select id="sbKind" aria-label="挪动方向">
+          <option value="cols">左右挪（按列）</option>
+          <option value="rows">前后挪（按排）</option>
+        </select>
+
+        <span class="sb-group" id="sbColsGroup">
+          <select id="sbScope" aria-label="哪几排">
+            <option value="all">全部排</option>
+            <option value="front">前几排</option>
+            <option value="back">后几排</option>
+          </select>
+          <input class="sb-num" id="sbRowN" type="number" min="1" value="2" aria-label="几排"><span class="sb-unit">排</span>
+          <select id="sbSide" aria-label="往哪边">
+            <option value="1">向右</option>
+            <option value="-1">向左</option>
+          </select>
+          <input class="sb-num" id="sbDist" type="number" min="1" value="2" aria-label="几列"><span class="sb-unit">列</span>
+          <select id="sbOverflow" aria-label="越界处理">
+            <option value="wrap">循环补位</option>
+            <option value="stop">碰边界停住</option>
+          </select>
+        </span>
+
+        <span class="sb-group" id="sbRowsGroup" hidden>
+          <select id="sbWhere" aria-label="怎么挪">
+            <option value="shift">前/后几排往前/往后挪</option>
+            <option value="scroll">整班滚动一轮</option>
+            <option value="frontEnd">前几排移到末尾</option>
+            <option value="backFront">后几排移到最前</option>
+          </select>
+          <select id="sbRowScope" aria-label="哪几排">
+            <option value="all">全部排</option>
+            <option value="front">前几排</option>
+            <option value="back">后几排</option>
+          </select>
+          <input class="sb-num" id="sbRowN2" type="number" min="1" value="2" aria-label="几排"><span class="sb-unit">排</span>
+          <select id="sbRowSide" aria-label="往哪边">
+            <option value="1">往后</option>
+            <option value="-1">往前</option>
+          </select>
+          <input class="sb-num" id="sbDist2" type="number" min="1" value="1" aria-label="几排"><span class="sb-unit">排</span>
+          <select id="sbRowOverflow" aria-label="越界处理">
+            <option value="wrap">循环补位</option>
+            <option value="stop">碰边界停住</option>
+          </select>
+        </span>
+
+        <button class="btn btn-sm btn-quiet" id="sbEdges" type="button">首尾两列互换</button>
+        <button class="btn btn-sm btn-quiet" id="sbHalves" type="button">上下两半互换</button>
+        <button class="btn btn-sm btn-quiet" id="sbSnake" type="button">蛇形错开</button>
+
+        <span class="sb-note" id="sbNote"></span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm" id="sbClose" type="button">收起</button>
+        <button class="btn btn-sm btn-accent" id="sbGo" type="button">就这么挪</button>
+      </div>
+
+      <div class="stage" id="stage">
+        <div class="board" id="board">
+          <span class="board-text">讲 台 ／ 黑 板</span>
+          <span class="board-door" id="boardDoor">门口在右</span>
+        </div>
+        <div class="grid-host" id="gridHost"></div>
+        <div class="stage-note" id="stageNote" hidden></div>
+      </div>
+
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="footerInfo">本地保存 · 双击文件即可使用</span>
+    <span class="footer-keys">Ctrl+Z 撤销 · Ctrl+Y 重做 · Ctrl+S 存快照 · Esc 关闭弹窗</span>
+  </footer>
+</div>
+
+<div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+<aside class="drawer" id="versionDrawer" hidden aria-label="历史记录">
+  <div class="drawer-head">
+    <h3 id="drawerTitle">历史记录</h3>
+    <span class="versions-hint" id="versionsHint">0 份 · 上限 50</span>
+    <button class="btn btn-icon" id="btnDrawerClose" aria-label="关闭抽屉">×</button>
+  </div>
+  <div class="drawer-tabs" role="tablist">
+    <button class="drawer-tab is-on" id="tabVersions" role="tab" aria-selected="true">快照</button>
+    <button class="drawer-tab" id="tabFlows" role="tab" aria-selected="false">流程</button>
+  </div>
+  <div class="versions-list" id="versionsList"></div>
+  <div class="flows-pane" id="flowsPane" hidden>
+    <div class="flows-list" id="flowsList"></div>
+    <div class="flows-empty" id="flowsEmpty">还没有录制过换位流程。<br>点下面的「开始录制」，按平时的习惯手动换一遍座位，系统会把每一步记下来。</div>
+  </div>
+  <div class="drawer-foot" id="versionsFoot">
+    <button class="btn" id="btnVersionsAll">全部快照</button>
+    <button class="btn btn-accent" id="btnDrawerSave">存快照</button>
+  </div>
+  <div class="drawer-foot" id="flowsFoot" hidden>
+    <button class="btn" id="btnFlowsImport">导入流程</button>
+    <button class="btn" id="btnFlowsExportAll">导出全部</button>
+    <button class="btn btn-accent" id="btnStartRecord">开始录制</button>
+  </div>
+</aside>
+
+<!-- 录制/回放时的状态条：一眼看出现在在哪种模式，并给退一步/暂停这些操作 -->
+<div class="mode-bar" id="modeBar" hidden>
+  <span class="mode-dot" id="modeDot"></span>
+  <span class="mode-title" id="modeTitle">录制中</span>
+  <span class="mode-sub" id="modeSub">已记 0 步</span>
+  <div class="mode-acts">
+    <button class="btn btn-sm" id="btnRecUndo" title="退上一步（画布一起退，不会新增步骤）">退一步</button>
+    <button class="btn btn-sm" id="btnRecRedo" title="把刚退掉的那一步放回来">放回</button>
+    <button class="btn btn-sm" id="btnRecPause" title="暂停录制：之后改的座位不进流程">暂停</button>
+    <button class="btn btn-sm" id="btnRecClear" title="清空已记的步骤，起点不变">清空重录</button>
+    <button class="btn btn-sm btn-accent" id="btnRecStop">停止并保存</button>
+    <button class="btn btn-sm" id="btnRecCancel">放弃录制</button>
+  </div>
+  <div class="mode-acts" id="modeActsReplay" hidden>
+    <button class="btn btn-sm btn-accent" id="btnReplayAbort">停止回放</button>
+  </div>
+</div>
+
+<div class="popover" id="popover" hidden></div>
+<div class="toasts" id="toasts"></div>
+
+<!-- 把 Excel/JSON 直接拖到窗口上也能导入 -->
+<div class="drop-hint" id="dropHint">
+  <div class="drop-card">
+    <div class="drop-icon">⇣</div>
+    <div class="drop-title">松手就读这个文件</div>
+    <div class="drop-sub">支持 .xlsx / .xls / .csv / .json</div>
+  </div>
+</div>
+
+<!-- 出错时把原因摆在页面上，避免“双击后一片空白但不知为什么” -->
+<pre id="crashLog" hidden></pre>
+<script>
+(function () {
+  var box = null;
+  function show(text) {
+    if (!box) {
+      box = document.getElementById('crashLog');
+      if (!box) return;
+      box.hidden = false;
+    }
+    box.textContent += text + '\n';
+  }
+  window.addEventListener('error', function (e) {
+    // 脚本语法错误：有 message；文件加载失败：只有 target（需要捕获阶段才收得到）
+    if (e.message) {
+      var where = '';
+      if (e.filename) where = ' @ ' + String(e.filename).split('/').pop() + ':' + e.lineno;
+      show('载入出错：' + e.message + where);
+      return;
+    }
+    var t = e.target;
+    if (t && (t.src || t.href)) {
+      show('文件加载失败：' + String(t.src || t.href).split('/').slice(-2).join('/'));
+    }
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e.reason;
+    show('载入出错：' + ((r && r.message) ? r.message : String(r)));
+  });
+})();
+</script>
+
+<script src="vendor/xlsx.full.min.js"></script>
+<script src="samples/seed.js"></script>
+<script src="src/util.js"></script>
+<script src="src/grid.js"></script>
+<script src="src/storage.js"></script>
+<script src="src/store.js"></script>
+<script src="src/rules.js"></script>
+<script src="src/versions.js"></script>
+<script src="src/flows.js"></script>
+<script src="src/shift.js"></script>
+<script src="src/xlsxwrite.js"></script>
+<script src="src/excel.js"></script>
+<script src="src/dnd.js"></script>
+<script src="src/anim.js"></script>
+<script src="src/tour.js"></script>
+  <script src="src/render.js"></script>
+<script src="src/ui.js"></script>
+<script src="src/main.js"></script>
+</body>
+</html>
